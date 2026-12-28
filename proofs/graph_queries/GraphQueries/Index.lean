@@ -252,8 +252,8 @@ Both run only from `index_info`: a label with a `Building` native index reports 
 progress. Since #4544 the loop is over every field of the info, and a Range field's column
 (`IndexId::Column`) and, with the `vector-index` feature, a Vector field's native vector index
 (`IndexId::Vector`) both count; a Fulltext field never does. Each index's own state is
-`Graph::index_build_read` (proofs/native_index), taken here as the per-field answer
-`Option Nat` (`none` = not a `Building` native index). -/
+`Graph::index_build_read` (proofs/native_index), and a vector index's count is
+`Graph::vector_build_progress`: both are taken here as the per-field answers of `NbIn`. -/
 
 /-- The `IndexInfo` fields `add_native_build` reads and writes: `pending: i32`,
 `progress: u64`, `total: u64` (graph/src/index/mod.rs). -/
@@ -261,6 +261,7 @@ structure BuildInfo where
   pending : Int
   progress : Nat
   total : Nat
+  failed : Bool := false
 
 -- RUST graph/src/graph/graph.rs `Graph::native_build_total` [PROVEN] Index.nativeBuildTotal (nvals of the label matrix / edge_count of the tensor, 0 when absent): addNativeBuild_pending, addNativeBuild_progress_le
 /-- `native_build_total` (graph.rs): the label's `nvals` / the type's `edge_count`; a name
@@ -274,127 +275,168 @@ inductive FieldTy where
   | range | fulltext | vector
 deriving DecidableEq
 
-/-- What `add_native_build` takes from one field `(ty, read)`, `read` being `index_build_read` of the
-field's `IndexId`: whether the field has a native index (Range or Vector; a Fulltext field is skipped
-with `continue`, its read never taken) and its read. -/
-def nbField (f : FieldTy × Option Nat) : Bool × Option Nat := (f.1 != .fulltext, f.2)
+/-- What `add_native_build` reads of one field: its type, `index_build_read` of its `IndexId`
+(`none` = not a `Building` native index), and `vector_build_progress`, the vectors a vector index's
+build has inserted out of those it inserts (`none` for a column, or before the build counted them),
+and whether that build gave up. -/
+structure NbIn where
+  ty : FieldTy
+  read : Option Nat
+  counted : Option (Nat × Nat)
+  failed : Bool := false
 
-/-- One turn of `add_native_build`'s loop over the info's fields: the pair is
-`(has a native index, index_build_read)` (`nbField`); the accumulator is `(indexes, least read)`. -/
-def nbStep (acc : Option (Int × Nat)) (a : Bool × Option Nat) : Option (Int × Nat) :=
-  if a.1 then
-    match a.2 with
-    | some read => some (match acc with | none => (1, read) | some (columns, least) => (columns + 1, min least read))
-    | none => acc
-  else acc
+/-- The build a field adds to the loop's list, as `(done, total)`: a Fulltext field is skipped with
+`continue`; a vector index's own count if it has one, else the entities read out of the label's. -/
+def nbField (entities : Nat) (f : NbIn) : Option (Nat × Nat) :=
+  if f.ty = .fulltext then none
+  else f.read.map (fun read => f.counted.getD (min read entities, entities))
 
-def nbFold (attrs : List (Bool × Option Nat)) : Option (Int × Nat) := attrs.foldl nbStep none
+def nbBuilds (entities : Nat) (fields : List NbIn) : List (Nat × Nat) := fields.filterMap (nbField entities)
 
--- RUST graph/src/graph/graph.rs `Graph::add_native_build` [PROVEN] Index.addNativeBuild (#3585, unconditional since #3751; per field, Range and Vector since #4544: nbField, nbCount_fields): addNativeBuild_none, addNativeBuild_pending, addNativeBuild_progress_le, addNativeBuild_progress_min, nbFold_cols; index_build_read is proofs/native_index
-/-- `add_native_build` (graph.rs); `attrs` is the info's fields through `nbField`. -/
-def addNativeBuild (g : G V) (isNode : Bool) (label : String) (attrs : List (Bool × Option Nat))
+/-- `behind` (the closure `min_by` orders by): the smaller share done, compared by cross products, and
+of equal shares the larger build. `true` when `a` is shown rather than `b`. -/
+def behind (a b : Nat × Nat) : Bool :=
+  decide (a.1 * b.2 < b.1 * a.2) || (decide (a.1 * b.2 = b.1 * a.2) && decide (b.2 ≤ a.2))
+
+/-- `builds.into_iter().min_by(behind).unwrap_or_default()`. -/
+def furthestBehind : List (Nat × Nat) → Nat × Nat
+  | [] => (0, 0)
+  | b :: l => l.foldl (fun a b => if behind a b then a else b) b
+
+-- RUST graph/src/graph/graph.rs `Graph::add_native_build` [PROVEN] Index.addNativeBuild (#3585, unconditional since #3751; per field, Range and Vector since #4544; since #4321 the build furthest behind, a vector index's by its own vectors: nbField, nbBuilds_fields): addNativeBuild_none, addNativeBuild_pending, addNativeBuild_one_of, addNativeBuild_progress_le, addNativeBuild_columns, addNativeBuild_failed; that no build has a smaller share is tested by a_building_vector_index_counts_in_its_labels_build; index_build_read is proofs/native_index
+/-- A native index with a job that gave up, building or built. -/
+def nbFailed (f : NbIn) : Bool := f.ty != .fulltext && f.failed
+
+/-- `add_native_build` (graph.rs). -/
+def addNativeBuild (g : G V) (isNode : Bool) (label : String) (fields : List NbIn)
     (info : BuildInfo) : BuildInfo :=
-  match nbFold attrs with
-  | none => info
-  | some (columns, least) =>
-    let total := nativeBuildTotal g isNode label
-    let done := min least total
-    { pending := info.pending + columns,
-      progress := if info.pending > 0 then min done info.progress else done,
-      total := total }
+  let entities := nativeBuildTotal g isNode label
+  let builds := nbBuilds entities fields
+  let failed := info.failed || fields.any nbFailed
+  if builds = [] then { info with failed }
+  else
+    let shown := furthestBehind
+      (builds ++ if info.pending > 0 then [(min info.progress entities, entities)] else [])
+    { pending := info.pending + builds.length, progress := shown.1, total := shown.2, failed }
 
 /-- Fields that are building native indexes. -/
-def nbCount (attrs : List (Bool × Option Nat)) : Nat :=
-  (attrs.filter (fun a => a.1 && a.2.isSome)).length
+def nbCount (fields : List NbIn) : Nat :=
+  (fields.filter (fun f => f.ty != .fulltext && f.read.isSome)).length
 
 /-- Each building Range or Vector field counts, a Fulltext field never (#4544): so a field with both a
 Range column and a Vector index that are building counts twice, once per index. -/
-theorem nbCount_fields (fs : List (FieldTy × Option Nat)) :
-    nbCount (fs.map nbField) = (fs.filter (fun f => f.1 != .fulltext && f.2.isSome)).length := by
-  induction fs with
+theorem nbBuilds_fields (entities : Nat) (fields : List NbIn) :
+    (nbBuilds entities fields).length = nbCount fields := by
+  induction fields with
   | nil => rfl
   | cons f l ih =>
-    simp only [nbCount, List.map_cons, List.filter_cons, nbField] at ih ⊢
-    split <;> simp_all
+    obtain ⟨ty, read, counted⟩ := f
+    simp only [nbBuilds, nbCount, List.filterMap_cons, List.filter_cons, nbField] at ih ⊢
+    cases ty <;> cases read <;> simp_all
 
-theorem nbCount_cons (r : Bool) (rd : Option Nat) (l : List (Bool × Option Nat)) :
-    nbCount ((r, rd) :: l) = nbCount l + (if r && rd.isSome then 1 else 0) := by
-  simp only [nbCount, List.filter_cons]
-  by_cases h : (r && rd.isSome) = true <;> simp [h] <;> omega
+theorem foldl_behind_mem : ∀ (l : List (Nat × Nat)) (b : Nat × Nat),
+    l.foldl (fun a b => if behind a b then a else b) b ∈ b :: l
+  | [], b => by simp
+  | c :: l, b => by
+    simp only [List.foldl_cons]
+    have ih := foldl_behind_mem l (if behind b c then b else c)
+    split at ih <;> rename_i h <;> simp only [h] <;> simp_all <;> grind
 
-theorem nbFold_cols : ∀ (attrs : List (Bool × Option Nat)) (acc : Option (Int × Nat)),
-    (attrs.foldl nbStep acc).map (·.1) =
-      (match acc with
-       | none => if nbCount attrs = 0 then none else some (nbCount attrs : Int)
-       | some (c, _) => some (c + nbCount attrs))
-  | [], acc => by cases acc <;> simp [nbCount]
-  | a :: l, acc => by
-    obtain ⟨r, rd⟩ := a
-    have ih := nbFold_cols l (nbStep acc (r, rd))
-    simp only [List.foldl_cons, ih, nbCount_cons]
-    cases r <;> cases rd <;> cases acc <;> simp [nbStep] <;> omega
+theorem furthestBehind_mem {l : List (Nat × Nat)} (h : l ≠ []) : furthestBehind l ∈ l := by
+  cases l with
+  | nil => exact absurd rfl h
+  | cons b l => exact foldl_behind_mem l b
 
-/-- No building Range column: the info is untouched (the label is not under native construction). -/
+/-- No building native index: the build shown is untouched (the label is not under native construction). -/
 theorem addNativeBuild_none (g : G V) (isNode : Bool) (label : String)
-    (attrs : List (Bool × Option Nat)) (info : BuildInfo) (h : nbCount attrs = 0) :
-    addNativeBuild g isNode label attrs info = info := by
-  have := nbFold_cols attrs none
-  have hn : nbFold attrs = none := by
-    unfold nbFold
-    cases hf : attrs.foldl nbStep none with
-    | none => rfl
-    | some x => rw [hf] at this; simp [h] at this
-  simp [addNativeBuild, hn]
+    (fields : List NbIn) (info : BuildInfo) (h : nbCount fields = 0) :
+    addNativeBuild g isNode label fields info =
+      { info with failed := info.failed || fields.any nbFailed } := by
+  have hb : nbBuilds (nativeBuildTotal g isNode label) fields = [] := by
+    apply List.eq_nil_of_length_eq_zero; rw [nbBuilds_fields, h]
+  simp [addNativeBuild, hb]
 
-/-- Each building Range column counts as one pending index, and the label's total is reported once. -/
+theorem nbBuilds_ne {entities : Nat} {fields : List NbIn} (h : 0 < nbCount fields) :
+    nbBuilds entities fields ≠ [] := by
+  intro hb
+  have := nbBuilds_fields entities fields
+  rw [hb] at this
+  simp at this
+  omega
+
+/-- Each building native index counts as one pending index. -/
 theorem addNativeBuild_pending (g : G V) (isNode : Bool) (label : String)
-    (attrs : List (Bool × Option Nat)) (info : BuildInfo) (h : 0 < nbCount attrs) :
-    (addNativeBuild g isNode label attrs info).pending = info.pending + nbCount attrs ∧
-    (addNativeBuild g isNode label attrs info).total = nativeBuildTotal g isNode label := by
-  have := nbFold_cols attrs none
-  have hne : ¬ nbCount attrs = 0 := by omega
-  cases hf : attrs.foldl nbStep none with
-  | none => rw [hf] at this; simp [hne] at this
-  | some x =>
-    obtain ⟨c, l⟩ := x
-    rw [hf] at this
-    simp [hne] at this
-    simp only [addNativeBuild, nbFold, hf]
-    simp [this]
+    (fields : List NbIn) (info : BuildInfo) (h : 0 < nbCount fields) :
+    (addNativeBuild g isNode label fields info).pending = info.pending + nbCount fields := by
+  simp [addNativeBuild, nbBuilds_ne h, nbBuilds_fields]
 
-/-- The reported progress never exceeds the label's entities (so `m/n` shows `m ≤ n`). -/
+/-- The label has failed exactly when it had, or a job of one of its native indexes gave up, whether
+that index is building or built. -/
+theorem addNativeBuild_failed (g : G V) (isNode : Bool) (label : String)
+    (fields : List NbIn) (info : BuildInfo) :
+    (addNativeBuild g isNode label fields info).failed = (info.failed || fields.any nbFailed) := by
+  simp only [addNativeBuild]; split <;> rfl
+
+/-- The progress and total shown are one build's: a native index's, or RediSearch's while it has a
+field pending. -/
+theorem addNativeBuild_one_of (g : G V) (isNode : Bool) (label : String)
+    (fields : List NbIn) (info : BuildInfo) (h : 0 < nbCount fields) :
+    let shown := addNativeBuild g isNode label fields info
+    let entities := nativeBuildTotal g isNode label
+    (shown.progress, shown.total) ∈ nbBuilds entities fields ∨
+      (0 < info.pending ∧ (shown.progress, shown.total) = (min info.progress entities, entities)) := by
+  intro shown entities
+  have hb := nbBuilds_ne (entities := entities) h
+  have hm := furthestBehind_mem (l := nbBuilds entities fields ++
+    if info.pending > 0 then [(min info.progress entities, entities)] else []) (by simp [hb])
+  have hs : (shown.progress, shown.total) = furthestBehind (nbBuilds entities fields ++
+      if info.pending > 0 then [(min info.progress entities, entities)] else []) := by
+    simp only [shown, addNativeBuild]
+    rw [ite_eq_right (by simpa [entities] using hb)]
+  rw [hs]
+  rcases List.mem_append.1 hm with hm | hm
+  · exact .inl hm
+  · split at hm
+    · rename_i hp; exact .inr ⟨hp, by simpa [hp] using hm⟩
+    · simp at hm
+
+/-- The reported progress never exceeds the reported total (so `m/n` shows `m ≤ n`), as a vector
+index's build never inserts more than it counted. -/
 theorem addNativeBuild_progress_le (g : G V) (isNode : Bool) (label : String)
-    (attrs : List (Bool × Option Nat)) (info : BuildInfo) (h : 0 < nbCount attrs) :
-    (addNativeBuild g isNode label attrs info).progress ≤ nativeBuildTotal g isNode label := by
-  have := nbFold_cols attrs none
-  have hne : ¬ nbCount attrs = 0 := by omega
-  cases hf : attrs.foldl nbStep none with
-  | none => rw [hf] at this; simp [hne] at this
-  | some x =>
-    obtain ⟨c, l⟩ := x
-    simp only [addNativeBuild, nbFold, hf]
-    split <;> omega
+    (fields : List NbIn) (info : BuildInfo) (h : 0 < nbCount fields)
+    (hc : ∀ f ∈ fields, ∀ c, f.counted = some c → c.1 ≤ c.2) :
+    (addNativeBuild g isNode label fields info).progress
+      ≤ (addNativeBuild g isNode label fields info).total := by
+  rcases addNativeBuild_one_of g isNode label fields info h with hm | ⟨_, hm⟩
+  · obtain ⟨f, hf, he⟩ := List.mem_filterMap.1 hm
+    unfold nbField at he
+    split at he
+    · cases he
+    · obtain ⟨read, _, he⟩ := Option.map_eq_some_iff.1 he
+      cases hcf : f.counted with
+      | none => simp [hcf] at he; omega
+      | some c => have := hc f hf c hcf; simp [hcf] at he; simp [he] at this; exact this
+  · simp only [Prod.mk.injEq] at hm; omega
 
-/-- While RediSearch has a field pending, the progress shown is the smaller of the two. -/
-theorem addNativeBuild_progress_min (g : G V) (isNode : Bool) (label : String)
-    (attrs : List (Bool × Option Nat)) (info : BuildInfo) (h : 0 < nbCount attrs)
-    (hp : 0 < info.pending) :
-    (addNativeBuild g isNode label attrs info).progress ≤ info.progress := by
-  have := nbFold_cols attrs none
-  have hne : ¬ nbCount attrs = 0 := by omega
-  cases hf : attrs.foldl nbStep none with
-  | none => rw [hf] at this; simp [hne] at this
-  | some x =>
-    obtain ⟨c, l⟩ := x
-    simp only [addNativeBuild, nbFold, hf]
-    simp [hp]
-    omega
+/-- With no vector index counted, the total is the label's entities. -/
+theorem addNativeBuild_columns (g : G V) (isNode : Bool) (label : String)
+    (fields : List NbIn) (info : BuildInfo) (h : 0 < nbCount fields)
+    (hc : ∀ f ∈ fields, f.counted = none) :
+    (addNativeBuild g isNode label fields info).total = nativeBuildTotal g isNode label := by
+  rcases addNativeBuild_one_of g isNode label fields info h with hm | ⟨_, hm⟩
+  · obtain ⟨f, hf, he⟩ := List.mem_filterMap.1 hm
+    unfold nbField at he
+    split at he
+    · cases he
+    · obtain ⟨read, _, he⟩ := Option.map_eq_some_iff.1 he
+      simp [hc f hf] at he; exact he.2.symm
+  · simp only [Prod.mk.injEq] at hm; exact hm.2
 
 /-- What `index_info` takes from one indexer entry: the label (or type), each field's
-`(has a native index, Graph::index_build_read)` (`nbField`), and the `IndexInfo` fields the native pass touches. -/
+type and build (`NbIn`), and the `IndexInfo` fields the native pass touches. -/
 structure InfoIn where
   label : String
-  attrs : List (Bool × Option Nat)
+  attrs : List NbIn
   info : BuildInfo
 
 -- RUST graph/src/graph/graph.rs `Graph::index_info` [PROVEN] Index.indexInfo (each info through add_native_build, unconditional since #3751): indexInfo_length, indexInfo_spec, indexInfo_progress_le; per info Index.addNativeBuild_none / _pending / _progress_le
@@ -422,13 +464,14 @@ theorem indexInfo_spec (g : G V) (a b : List InfoIn) (t : String) (r : BuildInfo
     · exact .inl ⟨i, hi, h1.symm, h2.symm⟩
     · exact .inr ⟨i, hi, h1.symm, h2.symm⟩
 
-/-- A reported node entry whose label has a building Range column shows at most the label's entities as
-progress (`m/n` with `m ≤ n`), whatever else the other fields do. -/
+/-- A reported node entry whose label has a building native index shows at most its total as progress
+(`m/n` with `m ≤ n`), whatever else the other fields do. -/
 theorem indexInfo_progress_le (g : G V) (a b : List InfoIn) (r : BuildInfo) (i : InfoIn) (hi : i ∈ a)
-    (hr : r = addNativeBuild g true i.label i.attrs i.info) (h : 0 < nbCount i.attrs) :
-    ("NODE", r) ∈ indexInfo g a b ∧ r.progress ≤ nativeBuildTotal g true i.label :=
+    (hr : r = addNativeBuild g true i.label i.attrs i.info) (h : 0 < nbCount i.attrs)
+    (hc : ∀ f ∈ i.attrs, ∀ c, f.counted = some c → c.1 ≤ c.2) :
+    ("NODE", r) ∈ indexInfo g a b ∧ r.progress ≤ r.total :=
   ⟨(indexInfo_spec g a b "NODE" r).2 (.inl ⟨rfl, i, hi, hr⟩),
-   hr ▸ addNativeBuild_progress_le g true i.label i.attrs i.info h⟩
+   hr ▸ addNativeBuild_progress_le g true i.label i.attrs i.info h hc⟩
 
 /-! ## `memory_usage_report` -/
 

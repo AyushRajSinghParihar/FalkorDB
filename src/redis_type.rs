@@ -244,7 +244,7 @@ fn log_rejected_key(
 /// label name would run as a directive (a crash, or a write through `%n`), and a
 /// NUL panics the logger, so `%` is doubled and control characters are written
 /// as escapes (which also keeps a line break from starting a record of its own).
-fn log_text(text: &str) -> String {
+pub fn log_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {

@@ -81,7 +81,7 @@ use crate::divergence_guard;
 use crate::graph_registry::{DbKey, GraphRegistry, KeyName};
 use crate::query_session::{QuerySession, WriteAbort, WriterGate};
 use crate::query_session::{hold_gil, holds_gil};
-use crate::redis_type::key_holds_graph;
+use crate::redis_type::{key_holds_graph, log_text};
 
 /// The prefix of `s` before its first NUL byte, or all of `s` if it holds none.
 ///
@@ -1946,7 +1946,7 @@ impl BuildHost for RedisBuildHost {
         &self,
         message: &str,
     ) {
-        log_warning(message);
+        log_warning(log_text(message));
     }
 }
 

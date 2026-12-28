@@ -2,7 +2,7 @@ from common import *
 from rdb_payload import (GraphValue, crc64, module_type_id, rdb_len, rdb_len_bytes,
                          rdb_module_values, reframe, T_ARRAY, T_INT64, T_INTERN_STRING,
                          T_NULL, T_STRING, T_VECTOR_F32)
-from index_utils import create_node_range_index, create_node_vector_index
+from index_utils import create_node_range_index, create_node_vector_index, wait_for_indices_to_sync
 from constraint_utils import create_mandatory_node_constraint, create_unique_node_constraint
 from infra.env import uses_existing_service
 import os
@@ -780,11 +780,13 @@ class testRestoreCorrupt():
             g.query("CREATE VECTOR INDEX FOR (n:V) ON (n.v) "
                     "OPTIONS {dimension:%d, similarityFunction:'euclidean'}" % dim)
             g.query("CREATE (:V {v: vecf32([1.0, 2.0])})")
+            wait_for_indices_to_sync(g)
             payload = capture_restore_payload(self.conn, "src", "dst")
             self.conn.flushall()
             self.conn.execute_command("GRAPH.RESTORE", "x", payload)
-            res = self.db.select_graph("x").query(
-                "CALL db.indexes() YIELD options RETURN options")
+            x = self.db.select_graph("x")
+            wait_for_indices_to_sync(x)
+            res = x.query("CALL db.indexes() YIELD options RETURN options")
             assert res.result_set[0][0]["v"]["dimension"] == dim
 
     def test_restore_refuses_an_unknown_vector_similarity_function(self):

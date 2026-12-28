@@ -2,9 +2,12 @@
 
 use std::iter::once;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use roaring::RoaringTreemap;
 
+use super::linker::WriteOptions;
+use super::rounds::main_l_build;
 use super::search_graph::VectorSearchGraph;
 use crate::entity_type::EntityType;
 use crate::graph::graph::Graph;
@@ -57,6 +60,35 @@ impl ResolvedVectorOptions {
     }
 }
 
+/// How far an index's build has come, for `db.indexes()`. Every version of the index shares it, as
+/// the build publishes only its end. No lock: a child forked to save the graph reads it too.
+pub struct BuildProgress {
+    /// How many vectors are in main.
+    inserted: AtomicU64,
+    /// How many go in in all, or [`u64::MAX`] until the build has counted them.
+    total: AtomicU64,
+    /// Whether a job of the index gave up. Only dropping the index, or a load, ends it.
+    pub failed: AtomicBool,
+}
+
+impl BuildProgress {
+    pub fn set(
+        &self,
+        inserted: u64,
+        total: u64,
+    ) {
+        self.inserted.store(inserted, Relaxed);
+        self.total.store(total, Relaxed);
+    }
+
+    /// How many vectors are in, and how many go in in all, or `None` until the build has counted
+    /// them.
+    pub fn get(&self) -> Option<(u64, u64)> {
+        let total = self.total.load(Relaxed);
+        (total < u64::MAX).then(|| (self.inserted.load(Relaxed).min(total), total))
+    }
+}
+
 /// One vector index in one version. A clone shares every graph.
 ///
 /// An id can have an entry in several graphs, and its newest entry says whether the index holds
@@ -64,13 +96,14 @@ impl ResolvedVectorOptions {
 #[derive(Clone)]
 pub struct VectorIndexVersion {
     options: ResolvedVectorOptions,
-    main: Arc<VectorSearchGraph>,
+    pub main: Arc<VectorSearchGraph>,
     /// Full graphs that wait for their merge into `main`, oldest first.
     sealed: Arc<[Arc<VectorSearchGraph>]>,
     /// The graph that `unfolded` is folded into.
     open: Option<Arc<VectorSearchGraph>>,
     /// The graphs that commits added since the last fold, oldest first.
     unfolded: Arc<[Arc<VectorSearchGraph>]>,
+    pub progress: Arc<BuildProgress>,
 }
 
 impl VectorIndexVersion {
@@ -83,12 +116,36 @@ impl VectorIndexVersion {
             sealed: Arc::default(),
             open: None,
             unfolded: Arc::default(),
+            progress: Arc::new(BuildProgress {
+                inserted: AtomicU64::new(0),
+                total: AtomicU64::new(u64::MAX),
+                failed: AtomicBool::new(false),
+            }),
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "no caller until #4321"))]
     pub const fn options(&self) -> ResolvedVectorOptions {
         self.options
+    }
+
+    /// What writing main needs, `attribute` being the id of the attribute that holds the vectors.
+    /// A 0 given for M or efConstruction means the default.
+    pub fn main_write_options(
+        &self,
+        attribute: u16,
+    ) -> WriteOptions {
+        let options = self.options();
+        let or_default = |given, default| if given == 0 { default } else { given };
+        let m = or_default(options.m, DEFAULT_M);
+        let ef_construction = or_default(options.ef_construction, DEFAULT_EF_CONSTRUCTION);
+        WriteOptions {
+            metric: options.metric,
+            // No vector is as long as a dimension that does not fit.
+            dimension: usize::try_from(options.dimension).unwrap_or(usize::MAX),
+            attribute,
+            m,
+            l_build: main_l_build(m, ef_construction),
+        }
     }
 
     /// Every graph but main, oldest first.
@@ -173,6 +230,8 @@ impl VersionedIndex for VectorIndexVersion {
         unreachable!("one job builds a vector index, not indexer batches")
     }
 
+    /// The fork has written nothing in the index, as no write reaches a vector index until #4324:
+    /// the published copy is right as it is.
     fn writer_rebase(
         &mut self,
         _state: &BuildState<()>,
@@ -181,7 +240,6 @@ impl VersionedIndex for VectorIndexVersion {
         _published: &Graph,
         _fork: &Graph,
     ) {
-        unreachable!("one job builds a vector index, not indexer batches")
     }
 
     fn indexer_catch_up(
@@ -269,22 +327,23 @@ mod tests {
             });
             let options = index.options();
             let numbers = [options.m, options.ef_construction, options.ef_runtime];
-            (
-                options.dimension,
-                options.metric,
-                numbers,
-                index.main.max_links(),
-            )
+            let main = index.main_write_options(7);
+            assert_eq!((main.dimension, main.attribute), (3, 7));
+            assert_eq!(main.metric, options.metric);
+            let main = [index.main.max_links(), main.m, main.l_build];
+            (options.dimension, options.metric, numbers, main)
         };
+        // Main has 1.1 times 2M links, and is written with half of efConstruction.
         let left_out = given(None, [None; 3]);
-        assert_eq!(left_out, (3, Metric::Euclidean, [16, 200, 10], 36));
-        // An M of 0 builds as 16: 1.1 times 2M links.
+        let defaults = ([16, 200, 10], [36, 16, 100]);
+        assert_eq!(left_out, (3, Metric::Euclidean, defaults.0, defaults.1));
         for (name, metric) in [("ip", Metric::Ip), ("cosine", Metric::Cosine)] {
             let zeros = given(Some(name), [Some(0); 3]);
-            assert_eq!(zeros, (3, metric, [0; 3], 36));
+            assert_eq!(zeros, (3, metric, [0; 3], [36, 16, 100]));
         }
-        let all = given(Some("euclidean"), [Some(5), Some(6), Some(usize::MAX)]);
-        assert_eq!(all, (3, Metric::Euclidean, [5, 6, usize::MAX], 11));
+        let all = given(Some("euclidean"), [Some(5), Some(60), Some(usize::MAX)]);
+        let numbers = [5, 60, usize::MAX];
+        assert_eq!(all, (3, Metric::Euclidean, numbers, [11, 5, 30]));
     }
 
     /// What falkordb-server 6.4.0 and 6.4.1 refuse and accept.

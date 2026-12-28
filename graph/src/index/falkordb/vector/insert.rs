@@ -142,6 +142,7 @@ impl GraphWriter {
     /// Goes on writing `graph`, a small one: a write's W. `options.m` is the graph's, and `newer`
     /// are the version's graphs newer than it, in any order. Reads every list, and keeps the
     /// linkers of each id. An entry point a newer graph decides moves to a live record.
+    #[cfg_attr(not(test), expect(dead_code, reason = "no caller until #4324"))]
     pub fn new(
         graph: VectorSearchGraph,
         options: WriteOptions,
@@ -258,6 +259,7 @@ impl GraphWriter {
     }
 
     /// Makes `id`'s entry a tombstone. A record it has keeps its links. Nothing is repaired.
+    #[cfg_attr(not(test), expect(dead_code, reason = "no caller until #4324"))]
     pub fn insert_tombstone(
         &mut self,
         id: u64,
@@ -684,11 +686,15 @@ impl GraphWriter {
         Some(id)
     }
 
-    /// Makes the live record closest to the mean of the live vectors the entry point.
+    /// Makes the live record closest to the mean of the live vectors the entry point. With no live
+    /// record it allocates nothing: the options' dimension may be one no vector has, however large.
     pub(super) fn choose_entry_point(
         &mut self,
         linker: &mut Linker,
     ) {
+        if self.live_ids().next().is_none() {
+            return;
+        }
         let (mut sums, mut count) = (vec![0.0f64; self.options.dimension], 0u64);
         for id in self.live_ids() {
             count += 1;
@@ -1026,7 +1032,8 @@ mod tests {
                     let (spawn, (sender, receiver)) = (test_spawn(threads), channel());
                     let send = move |main: GraphWriter| sender.send(main).unwrap();
                     let (ids, done) = ((200..1_200).collect(), Box::new(send.clone()));
-                    build(options, &ids, attributes.clone(), Arc::clone(&spawn), done);
+                    let (vectors, pool) = (attributes.clone(), Arc::clone(&spawn));
+                    build(options, &ids, vectors, pool, Box::new(|_, _| true), done);
                     let main = Arc::new(
                         receiver
                             .recv_timeout(Duration::from_secs(120))
@@ -1395,6 +1402,16 @@ mod tests {
         written.insert(500, vec![0.0; 4]);
         assert_eq!(written.missed(), []);
         written.check();
+    }
+
+    /// A dimension that no vector has costs nothing, however large: main stays empty.
+    #[test]
+    fn a_main_with_no_record_gets_no_entry_point() {
+        let mut options = line(2, &[(0, &[])], &[]).writer.options;
+        options.dimension = usize::MAX;
+        let mut main = GraphWriter::over_main(VectorSearchGraph::new(2), options, &[]);
+        connect(&mut main, &AttributeStore::new(), false);
+        assert_eq!(main.graph().entry_point(), None);
     }
 
     /// At 64 records the entry point moves to the middle. The old one had no link to it, and as

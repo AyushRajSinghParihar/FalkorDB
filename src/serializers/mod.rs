@@ -610,6 +610,7 @@ fn decode_schema_entry(
 
         Some(IndexInfo {
             label: ArcStr::new(),
+            failed: false,
             pending: 0,
             progress: 0,
             total: 0,

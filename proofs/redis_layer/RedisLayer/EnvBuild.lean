@@ -176,8 +176,9 @@ theorem publish_log (f : Th → Th) (extra : List Ev) (t : Th) (hm : t.main = fa
   obtain ⟨_, h2, h3⟩ := hf ⟨false, true, t.log ++ [Ev.gilLock]⟩
   simp [publish, gilAcquire, holdsGil, hm, hc, gilDrop, h2, h3]
 
--- RUST src/graph_core.rs `<RedisBuildHost as BuildHost>::warn` [PROVEN] EnvBuild.warn: warn_appends (log_warning appends exactly the message)
-/-- `RedisBuildHost::warn`: `log_warning(message)` appends the message to the server log. -/
+-- RUST src/graph_core.rs `<RedisBuildHost as BuildHost>::warn` [PROVEN] EnvBuild.warn: warn_appends (one line, the message as log_text writes it, which GraphPersist/RedisType/Load.lean covers)
+/-- `RedisBuildHost::warn`: `log_warning(log_text(message))` appends the message, escaped for the logger, to the
+server log. -/
 def warn (serverLog : List String) (message : String) : List String := serverLog ++ [message]
 
 theorem warn_appends (l : List String) (m : String) : warn l m = l ++ [m] := rfl

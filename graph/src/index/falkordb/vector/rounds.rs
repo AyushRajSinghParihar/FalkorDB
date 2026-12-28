@@ -39,6 +39,11 @@ use crate::index::falkordb::online_build::{Spawn, fan_out};
 /// id goes in. A task that panics stops the rounds: `done` is dropped, never run.
 pub type Done = Box<dyn FnOnce(GraphWriter) + Send>;
 
+/// Called as each round is about to start, and once more after the last, with how many ids are in
+/// and how many go in in all. `false` stops the rounds: `done` is dropped, never run. It cannot
+/// change what the rounds build.
+pub type OnRound = Box<dyn Fn(usize, usize) -> bool + Send + Sync>;
+
 /// A round takes at most this percent of the records of main'.
 const ROUND_PERCENT: u64 = 2;
 
@@ -62,13 +67,14 @@ pub fn build(
     ids: &RoaringTreemap,
     attributes: AttributeStore,
     spawn: Spawn,
+    on_round: OnRound,
     done: Done,
 ) {
     let main = GraphWriter::over_main(VectorSearchGraph::new(options.m as u64), options, &[]);
     let mut with_vector: Vec<u64> = ids.iter().collect();
     retain_valid_vectors(options, &attributes, &mut with_vector);
     let insert_order = insert_order(with_vector);
-    run_rounds(main, insert_order, None, attributes, spawn, done);
+    run_rounds(main, insert_order, None, attributes, spawn, on_round, done);
 }
 
 /// The merge's insert step: P's live records go into `main`, main' after the delete step, which
@@ -78,6 +84,7 @@ pub fn build(
 ///
 /// A record a newer graph decides may have no vector here, or another one: it goes in first, as it
 /// is, with its links in P to its live records ([`GraphWriter::insert_as_is`]), which all go in.
+#[cfg_attr(not(test), expect(dead_code, reason = "no caller until #4326"))]
 pub fn insert_pending(
     mut main: GraphWriter,
     pending: VectorSearchGraph,
@@ -101,7 +108,16 @@ pub fn insert_pending(
     }
     live -= &decided;
     let insert_order = insert_order(live.iter().collect());
-    run_rounds(main, insert_order, Some(pending), attributes, spawn, done);
+    let (pending, on_round) = (Some(pending), Box::new(|_, _| true));
+    run_rounds(
+        main,
+        insert_order,
+        pending,
+        attributes,
+        spawn,
+        on_round,
+        done,
+    );
 }
 
 /// How many vectors [`retain_valid_vectors`] reads at once, into one buffer.
@@ -185,6 +201,7 @@ struct Run {
     pending: Option<VectorSearchGraph>,
     attributes: AttributeStore,
     spawn: Spawn,
+    on_round: OnRound,
 }
 
 /// Runs the rounds over `insert_order`, [`insert_order`]'s.
@@ -194,6 +211,7 @@ fn run_rounds(
     pending: Option<VectorSearchGraph>,
     attributes: AttributeStore,
     spawn: Spawn,
+    on_round: OnRound,
     done: Done,
 ) {
     for &id in &insert_order {
@@ -205,6 +223,7 @@ fn run_rounds(
         pending,
         attributes,
         spawn,
+        on_round,
     };
     run_round(run, 0, done);
 }
@@ -216,6 +235,9 @@ fn run_round(
     first: usize,
     done: Done,
 ) {
+    if !(run.on_round)(first, run.insert_order.len()) {
+        return;
+    }
     let ids_left = run.insert_order.len() - first;
     if ids_left == 0 {
         let Run {
@@ -385,7 +407,8 @@ mod tests {
     ) -> GraphWriter {
         let (ids, attributes) = (ids.iter().copied().collect(), attributes.clone());
         finish(spawn, move |spawn, done| {
-            build(options, &ids, attributes, spawn, done);
+            let on_round = Box::new(|_, _| true);
+            build(options, &ids, attributes, spawn, on_round, done);
         })
     }
 

@@ -980,6 +980,7 @@ impl Indexer {
                 let (progress, total) = index.progress();
                 IndexInfo {
                     label: label.clone(),
+                    failed: false,
                     pending: index.pending_count(),
                     progress,
                     total,

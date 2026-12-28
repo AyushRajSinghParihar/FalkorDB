@@ -25,6 +25,7 @@ use super::{
     FnArguments, FnType, Functions, Type, empty_procedure_batch, get_functions, get_udf_functions,
 };
 use crate::{
+    index::FAILED_STATUS,
     index::indexer::{IndexInfo, IndexType},
     runtime::{
         batch::{Batch, Column},
@@ -104,6 +105,7 @@ pub fn register(funcs: &mut Functions) {
 
             for IndexInfo {
                 label,
+                failed,
                 pending,
                 progress,
                 total,
@@ -204,7 +206,9 @@ pub fn register(funcs: &mut Functions) {
                                 |sw| sw.into_iter().map(Value::String).collect(),
                             ))));
                             col_entitytype.push(Value::String(ArcStr::from(entity_type)));
-                            col_status.push(if pending > 0 {
+                            col_status.push(if failed {
+                                Value::String(ArcStr::from(FAILED_STATUS))
+                            } else if pending > 0 {
                                 Value::String(ArcStr::from(format!(
                                     "[Indexing] {progress}/{total}: UNDER CONSTRUCTION"
                                 )))

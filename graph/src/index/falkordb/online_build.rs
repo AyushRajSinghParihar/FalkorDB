@@ -10,6 +10,9 @@
 //! once the graph is gone, so is the job. Nothing here knows about Redis: a batch publishes
 //! through the builder's [`BuildHost`].
 //!
+//! A vector index has no batches: one `VectorBuildJob` (`vector/jobs.rs`) builds it whole, over the
+//! pool's workers, and publishes once.
+//!
 //! **A batch holds no lock while it reads.** It reads on a new build version of the published one
 //! ([`Graph::new_build_version`]), which only it holds, and then publishes through the host
 //! ([`MvccGraph::commit_indexer_batch`]). What committed meanwhile decides how the batch goes in;
@@ -30,12 +33,17 @@
 //! [`MvccGraph::commit`]: crate::graph::mvcc_graph::MvccGraph::commit
 //! [`MvccGraph::commit_indexer_batch`]: crate::graph::mvcc_graph::MvccGraph::commit_indexer_batch
 
+use std::cell::Cell;
 use std::iter;
 use std::ops::Range;
+#[cfg(any(test, feature = "vector-index"))]
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
+#[cfg(any(test, feature = "vector-index"))]
+use super::vector::jobs::VectorBuildJob;
 use super::versioned::CatchUp;
 use super::versioned::{Discarded, IndexId, IndexerCommit, PreparedBatch};
 use crate::graph::graph::Graph;
@@ -58,7 +66,8 @@ pub trait BuildHost: Send + Sync {
     );
 
     /// Report what an operator should see: a batch whose version was refused, after which its
-    /// index's build stops. The default writes to stderr; the Redis host logs it.
+    /// index's build stops, or a vector index's build that failed. The default writes to stderr;
+    /// the Redis host logs it.
     fn warn(
         &self,
         message: &str,
@@ -213,7 +222,7 @@ pub(crate) enum Step {
 /// make their own.
 pub(crate) struct Builder {
     sizing: Sizing,
-    host: Arc<dyn BuildHost>,
+    pub(crate) host: Arc<dyn BuildHost>,
     pool: OnceLock<ThreadPool>,
     /// Set by the stop, for good. A batch checks it before it reads and again before it publishes:
     /// one that has not started reading does not, and one that waited to publish publishes
@@ -227,6 +236,10 @@ pub(crate) struct Builder {
     /// what a job does then ([`Step::Failed`]).
     #[cfg(test)]
     pub(crate) refuse_publish: AtomicBool,
+    /// Run as each task starts, on its thread: for a test that acts in the middle of a vector
+    /// index's build, or makes one of its tasks panic.
+    #[cfg(test)]
+    pub(crate) before_task: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Builder {
@@ -243,6 +256,8 @@ impl Builder {
             while_reading: Mutex::new(None),
             #[cfg(test)]
             refuse_publish: AtomicBool::new(false),
+            #[cfg(test)]
+            before_task: Mutex::new(None),
         })
     }
 
@@ -279,7 +294,8 @@ impl Builder {
             .is_none_or(|pool| pool.shutdown_within(wait))
     }
 
-    /// Start the job that builds generation `generation` of index `id` of `graph`. Never blocks:
+    /// Start the job that builds generation `generation` of index `id` of `graph`: a vector index's
+    /// builds it whole (`VectorBuildJob`), any other's in batches ([`Job`]). Never blocks:
     /// the builder's is called from [`MvccGraph::commit`], under the host's global lock.
     ///
     /// [`MvccGraph::commit`]: crate::graph::mvcc_graph::MvccGraph::commit
@@ -289,26 +305,63 @@ impl Builder {
         id: IndexId,
         generation: u64,
     ) {
-        self.submit(Job::new(Arc::clone(self), graph, id, generation));
+        match id {
+            #[cfg(any(test, feature = "vector-index"))]
+            IndexId::Vector(entity, key) => {
+                VectorBuildJob::new(Arc::clone(self), graph, (entity, key), generation).start();
+            }
+            id => self.submit(Job::new(Arc::clone(self), graph, id, generation)),
+        }
     }
 
-    /// Run `job`'s next batch on the pool. A builder takes jobs once started: the module's is
-    /// started before any graph exists ([`start`]), and a test starts its own.
+    /// Run `job`'s next batch on the pool.
     fn submit(
         &self,
         job: Job,
+    ) {
+        self.spawn(move || job.run());
+    }
+
+    /// Run `task` on the pool. A builder takes tasks once started: the module's is
+    /// started before any graph exists ([`start`]), and a test starts its own.
+    pub(crate) fn spawn(
+        &self,
+        task: impl FnOnce() + Send + 'static,
     ) {
         debug_assert!(
             self.pool.get().is_some(),
             "a job was submitted before the builder started"
         );
         if let Some(pool) = self.pool.get() {
-            pool.spawn(move || job.run(), None);
+            pool.spawn(task, None);
         }
     }
 
+    /// As [`Self::spawn`], for a job that starts again if it panics: a panic in `task` ends only
+    /// the task, until the job calls [`end_containment`].
+    #[cfg(any(test, feature = "vector-index"))]
+    pub(crate) fn spawn_contained(
+        &self,
+        task: impl FnOnce() + Send + 'static,
+    ) {
+        #[cfg(test)]
+        let before = self.before_task.lock().clone();
+        self.spawn(move || {
+            PANIC_IS_CONTAINED.set(true);
+            // The host's panic hook has reported it.
+            let _panic = catch_unwind(AssertUnwindSafe(|| {
+                #[cfg(test)]
+                if let Some(before) = before {
+                    before();
+                }
+                task();
+            }));
+            PANIC_IS_CONTAINED.set(false);
+        });
+    }
+
     /// Whether the builder was stopped ([`Self::stop_within`]).
-    fn stopped(&self) -> bool {
+    pub(crate) fn stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
     }
 
@@ -328,7 +381,24 @@ impl Builder {
     }
 }
 
-/// Runs a task on the build pool (`Builder::spawn`, #4321). It must not wait for the task.
+thread_local! {
+    static PANIC_IS_CONTAINED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether a panic on this thread, now, costs only the unpublished work of a vector index's job
+/// ([`Builder::spawn_contained`]), so the host's panic hook must not end the process.
+#[must_use]
+pub fn in_contained_job() -> bool {
+    PANIC_IS_CONTAINED.get()
+}
+
+/// Called by a job that is about to publish: from here on a panic ends the process.
+#[cfg(any(test, feature = "vector-index"))]
+pub(crate) fn end_containment() {
+    PANIC_IS_CONTAINED.set(false);
+}
+
+/// Runs a job's task on the build pool ([`Builder::spawn_contained`]). It must not wait for the task.
 pub type Spawn = Arc<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
 
 /// How many items one [`fan_out`] task takes.

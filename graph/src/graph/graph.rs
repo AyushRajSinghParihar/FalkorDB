@@ -65,6 +65,7 @@
 
 use arcstr::ArcStr;
 use std::{
+    cell::LazyCell,
     collections::HashMap,
     hash::Hash,
     num::NonZeroUsize,
@@ -84,6 +85,7 @@ use roaring::RoaringTreemap;
 use thiserror::Error;
 
 use crate::index::falkordb::falkordb_index::ScanFilter;
+use crate::index::falkordb::vector::version::BuildProgress;
 use crate::index::falkordb::versioned::IndexId;
 use crate::index::falkordb::{
     cch::{CchError, CchIndex, CchIndexDef},
@@ -3540,6 +3542,12 @@ impl Graph {
         &self.relationship_attrs
     }
 
+    /// Borrow the node attribute store directly.
+    #[cfg(any(test, feature = "vector-index"))]
+    pub(crate) const fn node_attrs(&self) -> &AttributeStore {
+        &self.node_attrs
+    }
+
     /// Batch variant of `get_relationship_attribute_by_idx`.
     /// Pushes one `Value` per id into `out`, substituting `default` for
     /// missing entries (so callers don't allocate a temp `Vec<Option<_>>`).
@@ -4543,16 +4551,20 @@ impl Graph {
 
     /// `info`'s label is under construction while any of its Range columns or native vector
     /// indexes is `Building` in this version: each such index counts as
-    /// pending. The progress shown is the label's build as a whole, out of the label's or type's
-    /// entities, as C shows it: the least any of those indexes has read, or what RediSearch has
-    /// populated of another of the label's fields if that is less. The
-    /// label's or type's entities are counted once, and only while one of its indexes builds.
+    /// pending. The progress shown is that of the build furthest behind, RediSearch's of another of
+    /// the label's fields included. A Range column's is the entities it has read, and RediSearch's
+    /// what it has populated, both out of the label's or type's entities, as C shows it. A vector
+    /// index's is the vectors its build has inserted, out of those the build's snapshot has; until
+    /// the build has counted them, 0 of the label's or type's entities. Those entities are counted
+    /// once, and only while one of the label's indexes builds. The label has failed if a
+    /// job of one of its vector indexes gave up, also once that index is built.
     fn add_native_build(
         &self,
         entity: EntityType,
         info: &mut IndexInfo,
     ) {
-        let mut building: Option<(i32, u64)> = None;
+        let entities = LazyCell::new(|| self.native_build_total(entity, &info.label));
+        let mut builds = Vec::new();
         for (attr, fields) in &info.fields {
             for field in fields {
                 let key = (info.label.clone(), attr.clone());
@@ -4561,27 +4573,30 @@ impl Graph {
                     IndexType::Vector => IndexId::Vector(entity, key),
                     IndexType::Fulltext => continue,
                 };
+                let build = self.vector_build_progress(&id);
+                info.failed |= build.is_some_and(|build| build.failed.load(Ordering::Relaxed));
                 if let Some(read) = self.index_build_read(&id) {
-                    building = Some(
-                        building
-                            .map_or((1, read), |(indexes, least)| (indexes + 1, least.min(read))),
-                    );
+                    let counted = build.and_then(BuildProgress::get);
+                    builds.push(counted.unwrap_or_else(|| (read.min(*entities), *entities)));
                 }
             }
         }
-        let Some((indexes, least)) = building else {
+        let indexes = builds.len() as i32;
+        if indexes == 0 {
             return;
-        };
-        let total = self.native_build_total(entity, &info.label);
-        let done = least.min(total);
+        }
         // RediSearch reports what it has populated while it has a field pending.
-        info.progress = if info.pending > 0 {
-            done.min(info.progress)
-        } else {
-            done
+        if info.pending > 0 {
+            builds.push((info.progress.min(*entities), *entities));
+        }
+        let behind = |a: &(u64, u64), b: &(u64, u64)| {
+            let share = |a: u64, b: u64| u128::from(a) * u128::from(b);
+            // The smaller share done, then the larger build: the map's order never shows.
+            share(a.0, b.1).cmp(&share(b.0, a.1)).then(b.1.cmp(&a.1))
         };
+        let furthest_behind = builds.into_iter().min_by(behind);
+        (info.progress, info.total) = furthest_behind.unwrap_or_default();
         info.pending += indexes;
-        info.total = total;
     }
 
     /// The entities of `label`, or of relationship type `label`: what a build's progress is out of.
