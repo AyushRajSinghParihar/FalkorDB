@@ -152,9 +152,7 @@ pub fn graph_copy(
     let serialized = serializers::encoder::vec_save_graph(&new_graph);
 
     // Wrap the decoded graph and set on dest key.
-    let mvcc = MvccGraph::from_graph(new_graph);
-    let graph_arc = mvcc.read();
-    graph_arc.set_indexer_graph(graph_arc.clone());
+    let mvcc = MvccGraph::from_loaded_graph(new_graph);
     let tg = ThreadedGraph::from_mvcc(mvcc);
     let boxed = Arc::new(RwLock::new(tg));
 

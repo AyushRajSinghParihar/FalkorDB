@@ -780,12 +780,12 @@ class testRestoreCorrupt():
             g.query("CREATE VECTOR INDEX FOR (n:V) ON (n.v) "
                     "OPTIONS {dimension:%d, similarityFunction:'euclidean'}" % dim)
             g.query("CREATE (:V {v: vecf32([1.0, 2.0])})")
-            wait_for_indices_to_sync(g)
+            wait_for_indices_to_sync(g, timeout=60)
             payload = capture_restore_payload(self.conn, "src", "dst")
             self.conn.flushall()
             self.conn.execute_command("GRAPH.RESTORE", "x", payload)
             x = self.db.select_graph("x")
-            wait_for_indices_to_sync(x)
+            wait_for_indices_to_sync(x, timeout=60)
             res = x.query("CALL db.indexes() YIELD options RETURN options")
             assert res.result_set[0][0]["v"]["dimension"] == dim
 

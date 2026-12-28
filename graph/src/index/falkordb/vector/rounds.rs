@@ -22,7 +22,7 @@
 //! prune, if they go in by the end of its round. So P's own neighbours, which a round's search
 //! cannot see, can stay linked.
 
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
 
 use roaring::RoaringTreemap;
@@ -40,9 +40,9 @@ use crate::index::falkordb::online_build::{Spawn, fan_out};
 pub type Done = Box<dyn FnOnce(GraphWriter) + Send>;
 
 /// Called as each round is about to start, and once more after the last, with how many ids are in
-/// and how many go in in all. `false` stops the rounds: `done` is dropped, never run. It cannot
+/// and how many go in in all. `Break` stops the rounds: `done` is dropped, never run. It cannot
 /// change what the rounds build.
-pub type OnRound = Box<dyn Fn(usize, usize) -> bool + Send + Sync>;
+pub type OnRound = Box<dyn Fn(usize, usize) -> ControlFlow<()> + Send + Sync>;
 
 /// A round takes at most this percent of the records of main'.
 const ROUND_PERCENT: u64 = 2;
@@ -108,7 +108,7 @@ pub fn insert_pending(
     }
     live -= &decided;
     let insert_order = insert_order(live.iter().collect());
-    let (pending, on_round) = (Some(pending), Box::new(|_, _| true));
+    let (pending, on_round) = (Some(pending), Box::new(|_, _| ControlFlow::Continue(())));
     run_rounds(
         main,
         insert_order,
@@ -235,7 +235,7 @@ fn run_round(
     first: usize,
     done: Done,
 ) {
-    if !(run.on_round)(first, run.insert_order.len()) {
+    if (run.on_round)(first, run.insert_order.len()).is_break() {
         return;
     }
     let ids_left = run.insert_order.len() - first;
@@ -407,7 +407,7 @@ mod tests {
     ) -> GraphWriter {
         let (ids, attributes) = (ids.iter().copied().collect(), attributes.clone());
         finish(spawn, move |spawn, done| {
-            let on_round = Box::new(|_, _| true);
+            let on_round = Box::new(|_, _| ControlFlow::Continue(()));
             build(options, &ids, attributes, spawn, on_round, done);
         })
     }

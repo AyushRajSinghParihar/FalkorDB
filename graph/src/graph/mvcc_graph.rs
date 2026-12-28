@@ -117,18 +117,25 @@ impl MvccGraph {
         Self::from_graph(Graph::new(n, e, cache_size, 0, name))
     }
 
-    /// Create an `MvccGraph` from an already-constructed `Graph`.
-    /// Used by the RDB load path. Starts the build of every vector index the graph holds
-    /// `Building`: a load leaves them empty, where it fills the Range columns itself.
+    /// Create an `MvccGraph` from an already-constructed `Graph`. A graph that was just loaded
+    /// goes through [`Self::from_loaded_graph`].
     #[must_use]
     pub fn from_graph(graph: Graph) -> Arc<Self> {
-        let to_build = graph.vector_indexes_to_build(None);
-        let mvcc = Arc::new(Self {
+        Arc::new(Self {
             graph: ArcSwap::from_pointee(graph),
-        });
-        for (id, generation) in to_build {
-            online_build::enqueue(Arc::downgrade(&mvcc), id, generation);
-        }
+        })
+    }
+
+    /// Create an `MvccGraph` from a `Graph` that was just loaded: from an RDB, or by
+    /// `GRAPH.COPY` or `GRAPH.RESTORE`. No commit published it, so what a commit does for the
+    /// version it publishes happens here: the indexers get the graph, and the builder starts the
+    /// builds the load left to do.
+    #[must_use]
+    pub fn from_loaded_graph(graph: Graph) -> Arc<Self> {
+        let mvcc = Self::from_graph(graph);
+        let version = mvcc.read();
+        version.set_indexer_graph(Arc::clone(&version));
+        online_build::enqueue_loaded(&mvcc);
         mvcc
     }
 
