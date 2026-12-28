@@ -748,6 +748,7 @@ class testRestoreCorrupt():
         options = x.query("CALL db.indexes() YIELD options RETURN options").result_set[0][0]["v"]
         assert options["efConstruction"] == 1099511627776
         assert options["efRuntime"] == 1099511627776
+        wait_for_indices_to_sync(x)
         res = x.query("CALL db.idx.vector.queryNodes('V', 'v', 1, vecf32([1.0, 2.0])) "
                       "YIELD node RETURN node.v")
         assert len(res.result_set) == 1
