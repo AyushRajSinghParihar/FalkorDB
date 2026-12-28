@@ -68,6 +68,8 @@ structure Field where
 
 structure IndexInfo where
   label : String
+  /-- The build of one of the label's indexes gave up (#4321). -/
+  failed : Bool := false
   pending : Int
   progress : Nat
   total : Nat
@@ -162,9 +164,10 @@ def attrOpts (fs : Option (List Field)) : List (String × V F) :=
 def optionsOf (i : IndexInfo) : List (String × V F) :=
   i.fieldOrder.foldl (fun m a => omInsert m a (.map (attrOpts (flookup i.fields a)))) []
 
-/-- `status` (:211-217). -/
+/-- `status`: `FAILED_STATUS` if a build gave up (#4321), else the label's build, else `OPERATIONAL`. -/
 def statusOf (i : IndexInfo) : String :=
-  if i.pending > 0 then s!"[Indexing] {i.progress}/{i.total}: UNDER CONSTRUCTION" else "OPERATIONAL"
+  if i.failed then "FAILED"
+  else if i.pending > 0 then s!"[Indexing] {i.progress}/{i.total}: UNDER CONSTRUCTION" else "OPERATIONAL"
 
 /-- Field names of one `Field` (`db_indexes`): the name if non-empty, then, for a range field with
 a non-empty name, C's two array companions `name:numeric:arr` and `name:string:arr` (#3751: formatted
@@ -507,9 +510,13 @@ theorem attrOpts_novec (fs : List Field) (h : ∀ f ∈ fs, f.vec = none) : attr
   simp [attrOpts, this]
 
 theorem statusOf_spec (i : IndexInfo) :
-    (i.pending ≤ 0 → statusOf i = "OPERATIONAL") ∧
-    (0 < i.pending → statusOf i = s!"[Indexing] {i.progress}/{i.total}: UNDER CONSTRUCTION") := by
-  unfold statusOf; constructor <;> intro h <;> split <;> first | rfl | omega
+    (i.failed = true → statusOf i = "FAILED") ∧
+    (i.failed = false → i.pending ≤ 0 → statusOf i = "OPERATIONAL") ∧
+    (i.failed = false → 0 < i.pending → statusOf i = s!"[Indexing] {i.progress}/{i.total}: UNDER CONSTRUCTION") := by
+  unfold statusOf
+  refine ⟨fun hf => by simp [hf], fun hf h => ?_, fun hf h => ?_⟩
+  · simp [hf, Int.not_lt.mpr h]
+  · simp [hf, h]
 
 /-- `info.fields` always ends with `NONE_INDEXABLE_FIELDS`. -/
 theorem infoNames_last (i : IndexInfo) : (infoNames i).getLast? = some "NONE_INDEXABLE_FIELDS" := by

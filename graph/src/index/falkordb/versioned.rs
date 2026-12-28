@@ -14,7 +14,7 @@ use crate::entity_type::EntityType;
 use crate::graph::graph::Graph;
 
 use super::falkordb_index::{FalkorDbIndex, IndexColumn, IndexKey};
-use super::vector::version::VectorIndexVersion;
+use super::vector::version::{BuildProgress, VectorIndexVersion};
 
 /// Build state of a versioned index, generic over its kind's cursor.
 ///
@@ -368,6 +368,23 @@ impl<K: VersionedIndex> IndexEntry<K> {
         matches!(self.state, BuildState::Building { .. })
     }
 
+    /// Whether this is generation `generation` of the index, and still `Building`.
+    #[cfg(any(test, feature = "vector-index"))]
+    pub(crate) const fn awaits_build(
+        &self,
+        generation: u64,
+    ) -> bool {
+        self.is_building() && self.generation == generation
+    }
+
+    /// Flip the index `Ready`: one job built it whole. It counts as a batch, so a writer that
+    /// forked before takes the published copy as it commits ([`Graph::rebase_onto_indexer_batches`]).
+    #[cfg(any(test, feature = "vector-index"))]
+    pub(crate) fn finish_build(&mut self) {
+        self.indexer_commits += 1;
+        self.state = BuildState::Ready;
+    }
+
     /// Where the next indexer batch resumes, or `None` once the index is `Ready`.
     pub(crate) const fn cursor(&self) -> Option<K::Cursor> {
         self.state.next()
@@ -674,6 +691,10 @@ impl Graph {
         for name in self.falkordb_index.column_names() {
             self.rebase_index::<IndexColumn>(published, &name);
         }
+        let vector_indexes = self.falkordb_index.vector_indexes.keys();
+        for name in vector_indexes.cloned().collect::<Vec<_>>() {
+            self.rebase_index::<VectorIndexVersion>(published, &name);
+        }
     }
 
     /// Whether [`Self::rebase_onto_indexer_batches`] has anything to do: whether an indexer batch
@@ -683,14 +704,16 @@ impl Graph {
         &self,
         published: &Self,
     ) -> bool {
-        published
-            .falkordb_index
-            .batch_published_since(&self.falkordb_index)
-            && self
-                .falkordb_index
+        let index = &self.falkordb_index;
+        published.falkordb_index.batch_published_since(index)
+            && (index
                 .column_names()
                 .iter()
                 .any(|name| self.overtaken::<IndexColumn>(published, name))
+                || index
+                    .vector_indexes
+                    .keys()
+                    .any(|name| self.overtaken::<VectorIndexVersion>(published, name)))
     }
 
     /// Whether an indexer batch moved on, in `published`, index `name`, still `Building` here: the
@@ -803,6 +826,19 @@ impl Graph {
         }
     }
 
+    /// How far the build of vector index `id` has come, or `None` if `id` is no vector index.
+    pub(crate) fn vector_build_progress(
+        &self,
+        id: &IndexId,
+    ) -> Option<&BuildProgress> {
+        let IndexId::Vector(entity, key) = id else {
+            return None;
+        };
+        let name = (*entity, key.clone());
+        let entry = VectorIndexVersion::entry(&self.falkordb_index, &name)?;
+        Some(&entry.index.progress)
+    }
+
     /// The generation of index `id` ([`IndexEntry::generation`]), and whether this version holds
     /// it `Building`, if it holds the index at all: which index a builder's job for it builds, and
     /// whether that build is still going.
@@ -822,7 +858,7 @@ impl Graph {
         }
     }
 
-    /// The columns this version holds `Building` that `older` does not hold as the same index,
+    /// The indexes this version holds `Building` that `older` does not hold as the same index,
     /// with their generations: created since, or dropped and created again. What a commit hands
     /// the builder, so each build starts once, however many commits it spans. Every writer's commit
     /// asks, so with no index `Building` here it answers without looking any index up by name.
@@ -830,15 +866,33 @@ impl Graph {
         &self,
         older: &Self,
     ) -> Vec<(IndexId, u64)> {
-        if !self.falkordb_index.has_building_columns() {
-            return Vec::new();
-        }
-        self.falkordb_index
-            .column_names()
-            .into_iter()
-            .filter_map(|name| {
+        let mut to_build = self.vector_indexes_to_build(Some(older));
+        if self.falkordb_index.has_building_columns() {
+            let columns = self.falkordb_index.column_names().into_iter();
+            to_build.extend(columns.filter_map(|name| {
                 let generation = self.building_since::<IndexColumn>(older, &name)?;
                 Some((IndexId::Column(name.0, name.1), generation))
+            }));
+        }
+        to_build
+    }
+
+    /// The vector indexes this version holds `Building`, with their generations: those `older`
+    /// does not hold as the same index, or every one for a graph just loaded, which has no older
+    /// version.
+    pub(crate) fn vector_indexes_to_build(
+        &self,
+        older: Option<&Self>,
+    ) -> Vec<(IndexId, u64)> {
+        let indexes = self.falkordb_index.vector_indexes.iter();
+        indexes
+            .filter(|(_, entry)| entry.is_building())
+            .filter_map(|(name, entry)| {
+                let generation = match older {
+                    Some(older) => self.building_since::<VectorIndexVersion>(older, name)?,
+                    None => entry.generation,
+                };
+                Some((IndexId::Vector(name.0, name.1.clone()), generation))
             })
             .collect()
     }

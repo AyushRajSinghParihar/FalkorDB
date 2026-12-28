@@ -409,11 +409,11 @@ theorem poolStep_keys_nodup (sz : Sizing) (work : EncodedTuples) (next : Option 
 
 /-! ## Starting, submitting and stopping -/
 
--- RUST graph/src/index/falkordb/online_build.rs `Builder::submit` [PROVEN] Online.lean submit: a job joins the queue; poolStep_keys_nodup
+-- RUST graph/src/index/falkordb/online_build.rs `Builder::submit` [PROVEN] Online.lean submit: a job joins the queue; poolStep_keys_nodup; through Builder::spawn
 /-- `Builder::submit`: the job joins the pool's queue. -/
 def submit (q : List QJob) (qj : QJob) : List QJob := q ++ [qj]
 
--- RUST graph/src/index/falkordb/online_build.rs `Builder::enqueue` [PROVEN] Online.lean enqueue (Job.new at the generation, submitted): enqueue_keys
+-- RUST graph/src/index/falkordb/online_build.rs `Builder::enqueue` [PROVEN] Online.lean enqueue (a column's: Job.new at the generation, submitted): enqueue_keys; a vector index's starts VectorBuildJob (#4321), whose rows are proofs/vector_index's Build.lean
 -- RUST graph/src/index/falkordb/online_build.rs `enqueue` [PROVEN] free fn: Builder::enqueue if the builder was started: Online.lean enqueue
 /-- `Builder::enqueue`: a new job at the index's generation, limit `cap`, submitted. -/
 def enqueue (sz : Sizing) (q : List QJob) (id generation : Nat) : List QJob :=

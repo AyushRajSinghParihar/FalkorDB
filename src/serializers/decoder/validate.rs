@@ -240,6 +240,7 @@ mod tests {
             relationship_types: vec![ArcStr::from("R")],
             indexes: vec![IndexInfo {
                 label: ArcStr::from("N"),
+                failed: false,
                 pending: 0,
                 progress: 0,
                 total: 0,

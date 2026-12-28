@@ -233,7 +233,10 @@ pub fn graph_init(
         .replace('\0', " ")
         .replace('%', "%%");
         log_warning(msg);
-        std::process::exit(1);
+        // What such a panic costs is the unpublished work of one run of a vector index's job.
+        if !online_build::in_contained_job() {
+            std::process::exit(1);
+        }
     }));
 
     // Every module argument, parsed and validated the way C's `Config_Init`

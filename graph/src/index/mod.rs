@@ -190,8 +190,13 @@ impl Hash for Field {
     }
 }
 
+/// The status `db.indexes()` shows for a label with a vector index whose job gave up.
+pub const FAILED_STATUS: &str = "FAILED";
+
 pub struct IndexInfo {
     pub label: ArcStr,
+    /// Whether a job of one of the label's vector indexes gave up.
+    pub failed: bool,
     pub pending: i32,
     pub progress: u64,
     pub total: u64,

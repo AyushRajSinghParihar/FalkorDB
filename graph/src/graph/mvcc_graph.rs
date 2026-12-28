@@ -72,6 +72,12 @@ use thiserror::Error;
 
 use crate::graph::graph::{Graph, NodeOpError};
 use crate::index::falkordb::online_build;
+#[cfg(any(test, feature = "vector-index"))]
+use crate::index::falkordb::vector::{
+    search_graph::VectorSearchGraph, version::VectorIndexVersion,
+};
+#[cfg(any(test, feature = "vector-index"))]
+use crate::index::falkordb::versioned::VersionedIndex;
 use crate::index::falkordb::versioned::{IndexerCommit, PreparedBatch};
 use crate::mvcc_stats::{self, Event};
 
@@ -112,12 +118,18 @@ impl MvccGraph {
     }
 
     /// Create an `MvccGraph` from an already-constructed `Graph`.
-    /// Used by the RDB load path.
+    /// Used by the RDB load path. Starts the build of every vector index the graph holds
+    /// `Building`: a load leaves them empty, where it fills the Range columns itself.
     #[must_use]
     pub fn from_graph(graph: Graph) -> Arc<Self> {
-        Arc::new(Self {
+        let to_build = graph.vector_indexes_to_build(None);
+        let mvcc = Arc::new(Self {
             graph: ArcSwap::from_pointee(graph),
-        })
+        });
+        for (id, generation) in to_build {
+            online_build::enqueue(Arc::downgrade(&mvcc), id, generation);
+        }
+        mvcc
     }
 
     /// The published version. Takes no lock.
@@ -310,6 +322,30 @@ impl MvccGraph {
         };
         self.publish(&published, Arc::new(version))?;
         Ok(fit)
+    }
+
+    /// Publish `main`, which a job built, as generation `generation` of vector index `name`, and
+    /// flip it `Ready`. It changes no graph data and keeps the data version. The caller, and the
+    /// errors, are as for [`Self::commit_indexer_batch`]. Returns whether it published: `false` if
+    /// the index was dropped or created again meanwhile, or is already built.
+    #[cfg(any(test, feature = "vector-index"))]
+    pub(crate) fn commit_vector_build(
+        &self,
+        name: &<VectorIndexVersion as VersionedIndex>::Name,
+        generation: u64,
+        main: Arc<VectorSearchGraph>,
+    ) -> Result<bool, CommitError> {
+        let published = self.graph.load_full();
+        let mut version = published.new_build_version();
+        let entry = VectorIndexVersion::entry_mut(&mut version.falkordb_index, name);
+        let Some(entry) = entry.filter(|entry| entry.awaits_build(generation)) else {
+            return Ok(false);
+        };
+        entry.index.main = main;
+        entry.finish_build();
+        Self::prepare(&published, &mut version, false)?;
+        self.publish(&published, Arc::new(version))?;
+        Ok(true)
     }
 
     /// The checks and the last changes before `new_graph` is published over `published`, the
