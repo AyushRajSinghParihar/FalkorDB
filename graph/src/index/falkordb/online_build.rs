@@ -702,6 +702,14 @@ pub(crate) fn enqueue(
     }
 }
 
+/// Start the builds a load left to do in `graph` ([`enqueue`]): every vector index it holds
+/// `Building`. A load leaves those empty, where it fills the Range columns itself.
+pub(crate) fn enqueue_loaded(graph: &Arc<MvccGraph>) {
+    for (id, generation) in graph.read().vector_indexes_to_build(None) {
+        enqueue(Arc::downgrade(graph), id, generation);
+    }
+}
+
 impl Sizing {
     /// A test's sizing ([`set_test_sizing`]): batches of `batch` entities. Up to the builder's
     /// floor that is [`Self::fixed`], as a test wants: a batch at the floor never limits its

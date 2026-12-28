@@ -16,6 +16,7 @@
 //!
 //! [`Builder::enqueue`]: crate::index::falkordb::online_build::Builder::enqueue
 
+use std::ops::ControlFlow;
 use std::sync::{Arc, Weak, atomic::Ordering::Relaxed};
 
 use roaring::RoaringTreemap;
@@ -211,7 +212,11 @@ impl Attempt {
         let spawn: Spawn = Arc::new(move |task| builder.spawn_contained(task));
         let on_round = move |inserted, total| {
             read.progress.set(inserted as u64, total as u64);
-            job.is_wanted()
+            if job.is_wanted() {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
         };
         let vectors = read.attributes.clone();
         let done = move |mut main: GraphWriter| {

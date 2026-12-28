@@ -144,9 +144,7 @@ unsafe extern "C" fn graph_rdb_load(
     }) {
         Ok(LoadedKey::Graph(graph)) => {
             // Single-key load (key_count == 1) -- graph is fully loaded.
-            let mvcc = MvccGraph::from_graph(*graph);
-            let graph_arc = mvcc.read();
-            graph_arc.set_indexer_graph(graph_arc.clone());
+            let mvcc = MvccGraph::from_loaded_graph(*graph);
             let tg = ThreadedGraph::from_mvcc(mvcc);
             let arc = Arc::new(RwLock::new(tg));
             register_graph_at(db, key_name, arc.clone());
@@ -161,10 +159,7 @@ unsafe extern "C" fn graph_rdb_load(
                 let mut decode_state = DECODE_STATE.lock();
                 let graph_key: DbKey = (db, key_name.clone());
                 if let Some(graph) = decode_state.finalized.remove(&graph_key) {
-                    let mvcc = MvccGraph::from_graph(graph);
-                    let graph_arc = mvcc.read();
-                    graph_arc.set_indexer_graph(graph_arc.clone());
-                    drop(graph_arc);
+                    let mvcc = MvccGraph::from_loaded_graph(graph);
                     // If a placeholder Arc was already registered for this
                     // key (main key loaded in middle of stream), mutate it
                     // in place rather than re-registering a fresh Arc --
@@ -905,10 +900,7 @@ fn install_graph(
     graph: graph::graph::graph::Graph,
     placeholder: Option<Arc<RwLock<ThreadedGraph>>>,
 ) {
-    let mvcc = MvccGraph::from_graph(graph);
-    let graph_arc = mvcc.read();
-    graph_arc.set_indexer_graph(graph_arc.clone());
-    drop(graph_arc);
+    let mvcc = MvccGraph::from_loaded_graph(graph);
 
     if let Some(ph) = placeholder {
         let mut placeholder_tg = ph.write();

@@ -735,7 +735,7 @@ impl GraphWriter {
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
-    use std::ops::Range;
+    use std::ops::{ControlFlow, Range};
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
@@ -1033,7 +1033,8 @@ mod tests {
                     let send = move |main: GraphWriter| sender.send(main).unwrap();
                     let (ids, done) = ((200..1_200).collect(), Box::new(send.clone()));
                     let (vectors, pool) = (attributes.clone(), Arc::clone(&spawn));
-                    build(options, &ids, vectors, pool, Box::new(|_, _| true), done);
+                    let on_round = Box::new(|_, _| ControlFlow::Continue(()));
+                    build(options, &ids, vectors, pool, on_round, done);
                     let main = Arc::new(
                         receiver
                             .recv_timeout(Duration::from_secs(120))

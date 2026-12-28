@@ -415,6 +415,7 @@ def submit (q : List QJob) (qj : QJob) : List QJob := q ++ [qj]
 
 -- RUST graph/src/index/falkordb/online_build.rs `Builder::enqueue` [PROVEN] Online.lean enqueue (a column's: Job.new at the generation, submitted): enqueue_keys; a vector index's starts VectorBuildJob (#4321), whose rows are proofs/vector_index's Build.lean
 -- RUST graph/src/index/falkordb/online_build.rs `enqueue` [PROVEN] free fn: Builder::enqueue if the builder was started: Online.lean enqueue
+-- RUST graph/src/index/falkordb/online_build.rs `enqueue_loaded` [PROVEN] free fn: `enqueue` for each index of Graph::vector_indexes_to_build with no older version: Rows.lean mem_vectorIndexesToBuild, Online.lean enqueue
 /-- `Builder::enqueue`: a new job at the index's generation, limit `cap`, submitted. -/
 def enqueue (sz : Sizing) (q : List QJob) (id generation : Nat) : List QJob :=
   submit q ⟨(id, generation), Job.new sz generation⟩
