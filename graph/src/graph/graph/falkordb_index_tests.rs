@@ -4268,16 +4268,18 @@ fn the_builder_finishes_its_builds_under_sustained_writes() {
 
 // --- Reads while a column builds ---
 
-/// The escalation a read query is given: it never writes.
-struct ReadOnly;
+/// The escalation a query is given: a read never writes, and a write has the graph for itself.
+struct Escalation(Result<(), &'static str>);
 
-impl WriteEscalation for ReadOnly {
+const READ_ONLY: Escalation = Escalation(Err("a read query does not write"));
+
+impl WriteEscalation for Escalation {
     fn upgrade_to_write(
         &self,
         _fork: &mut Graph,
         _shared: bool,
     ) -> Result<(), String> {
-        Err("a read query does not write".into())
+        self.0.map_err(Into::into)
     }
 }
 
@@ -4298,7 +4300,7 @@ fn run_on(
         None,
         0,
         None,
-        &ReadOnly,
+        &READ_ONLY,
     );
     let summary = runtime.query().expect("the query runs");
     let column = runtime.return_names[0].id;
@@ -4997,7 +4999,9 @@ mod staged_vectors {
             .native
             .vectors
             .iter()
-            .map(|((_, (label, _)), ids)| format!("{label} {:?}", ids.iter().collect::<Vec<_>>()))
+            .map(|((_, (label, _)), changed)| {
+                format!("{label} {:?}", changed.ids.iter().collect::<Vec<_>>())
+            })
             .collect();
         indexes.sort();
         g.apply_index_writes(&mut docs);
@@ -5397,12 +5401,12 @@ fn drop_vector_index_on(
     .unwrap();
 }
 
-/// Builds the index on `name` from `g`'s vectors, as its build job does, and leaves it built.
+/// The main graph of the index on `name` from `g`'s vectors, as its build job makes it.
 #[cfg(feature = "vector-index")]
-fn build_vector_index(
-    g: &mut Graph,
+fn vector_main_of(
+    g: &Graph,
     name: &VectorName,
-) {
+) -> Arc<VectorSearchGraph> {
     let (attributes, ids) = match name.0 {
         EntityType::Node => (g.node_attrs.clone(), entity_ids(g, name)),
         EntityType::Relationship => (g.relationship_attrs.clone(), entity_ids(g, name)),
@@ -5418,9 +5422,19 @@ fn build_vector_index(
     rounds::build(options, &ids, attributes.clone(), spawn, on_round, done);
     let mut main = receiver.recv_timeout(Duration::from_secs(60)).unwrap();
     reachability::connect(&mut main, &attributes, false);
+    Arc::new(main.into_graph())
+}
+
+/// Builds the index on `name` from `g`'s vectors, and leaves it built.
+#[cfg(feature = "vector-index")]
+fn build_vector_index(
+    g: &mut Graph,
+    name: &VectorName,
+) {
+    let main = vector_main_of(g, name);
     let entry = VectorIndexVersion::entry_mut(&mut g.falkordb_index, name).unwrap();
-    entry.index.main = Arc::new(main.into_graph());
-    entry.state = BuildState::Ready;
+    entry.index.main = main;
+    entry.finish_build();
 }
 
 /// The nodes of `name`'s label, or the relationships of its type.
@@ -5489,7 +5503,9 @@ fn exact_knn(
     let mut rows: Vec<(u64, f64)> = entity_ids(g, name)
         .into_iter()
         .filter_map(|id| match vector(id)? {
-            Value::VecF32(vector) => Some((id, vec_distance::euclidean(query, &vector)?)),
+            Value::VecF32(vector) if vector.iter().all(|x| x.is_finite()) => {
+                Some((id, vec_distance::euclidean(query, &vector)?))
+            }
             _ => None,
         })
         .collect();
@@ -5675,6 +5691,482 @@ fn a_knn_reads_one_version_while_a_writer_publishes_others() {
         }
     });
     assert!(seen_all(), "the readers did not see every state: {seen:?}");
+}
+
+// --- Write queries and the native vector index ---
+
+#[cfg(feature = "vector-index")]
+mod vector_writes {
+    use super::*;
+    use crate::index::falkordb::vector::search::tests::Version;
+    use crate::index::falkordb::vector::search_graph::Links;
+    use std::collections::BTreeMap;
+    use std::mem;
+    use std::ops::Range;
+
+    /// Runs the write `query` on `fork`, up to its commit.
+    fn run(
+        fork: &mut Graph,
+        query: &str,
+    ) {
+        let _ = init_functions();
+        let plan = fork.get_plan(query).expect(query);
+        let runtime = Runtime::new(
+            mem::replace(fork, Graph::new(1, 1, 0, 1, "")),
+            plan.parameters.clone(),
+            Arc::clone(&plan.plan),
+            false,
+            String::new(),
+            -1,
+            false,
+            None,
+            0,
+            None,
+            &Escalation(Ok(())),
+        );
+        runtime.query().map(|_| ()).expect(query);
+        let refused = runtime.publish(|written| {
+            *fork = written;
+            Err(())
+        });
+        assert_eq!(refused, Err(()));
+    }
+
+    /// Runs the write `query` on `mvcc` and commits it.
+    fn write(
+        mvcc: &Arc<MvccGraph>,
+        query: &str,
+    ) -> Arc<Graph> {
+        commit_write(mvcc, |fork| run(fork, query));
+        mvcc.read()
+    }
+
+    fn index<'g>(
+        g: &'g Graph,
+        name: &VectorName,
+    ) -> &'g IndexEntry<VectorIndexVersion> {
+        VectorIndexVersion::entry(&g.falkordb_index, name).expect("an index")
+    }
+
+    /// Everything the index on `name` reaches in `g`: each graph's records with their links, its
+    /// tombstones and its entry point, newest graph first.
+    fn contents(
+        g: &Graph,
+        name: &VectorName,
+    ) -> Vec<String> {
+        let graphs = index(g, name).index.searched_graphs();
+        let contents = graphs.map(|graph| {
+            let links = |id| Vec::from_iter(graph.links(id).into_iter().flat_map(Links::iter));
+            let records = Vec::from_iter(graph.record_ids().map(|id| (id, links(id))));
+            let tombstones = Vec::from_iter(graph.tombstone_ids());
+            format!("{records:?} {tombstones:?} {:?}", graph.entry_point())
+        });
+        contents.collect()
+    }
+
+    /// L1 and L2: unless it builds, the index on `name` holds exactly the entities `g` has with its
+    /// label or type and a valid vector, and a KNN returns each it can reach, with its score.
+    fn assert_holds(
+        g: &Graph,
+        name: &VectorName,
+        what: &str,
+    ) {
+        let IndexEntry { index, .. } = index(g, name);
+        let query = vec![1.5; index.options().dimension as usize];
+        match knn(g, name, &query, usize::MAX) {
+            Ok(rows) => {
+                let exact = exact_knn(g, name, &query);
+                let held: RoaringTreemap = exact.iter().map(|row| row.0).collect();
+                assert_eq!(index.held_ids(), held, "{what}");
+                // Without Constraint 15's first case: ids that only two dead records in a row lead to.
+                let graphs = index.searched_graphs().cloned().collect();
+                let reachable = Version::new(graphs, BTreeMap::new()).reachable();
+                let found = exact.into_iter().filter(|row| reachable.contains(&row.0));
+                assert_eq!(rows, found.collect::<Vec<_>>(), "{what}");
+            }
+            Err(refused) => assert!(refused.contains("under construction"), "{refused}"),
+        }
+    }
+
+    /// How many graphs a query searches, and how many entries they have besides main's.
+    fn counts(
+        g: &Graph,
+        name: &VectorName,
+    ) -> (usize, u64) {
+        let index = &index(g, name).index;
+        (index.graph_count(), index.entries_not_in_main())
+    }
+
+    /// 60 [`people_on_a_grid`] and `knows` relationships, under an index on each, both built.
+    fn built(knows: usize) -> (Arc<MvccGraph>, [VectorName; 2]) {
+        let (mut g, _, names) = people_on_a_grid(60, knows);
+        for name in &names {
+            create_vector_index_on(&mut g, name, None);
+            build_vector_index(&mut g, name);
+        }
+        (MvccGraph::from_graph(g), names)
+    }
+
+    /// Publishes what a job makes of the built index on `name`: a merge of everything, or a fold of
+    /// some of the graphs commits added, and a seal or not.
+    fn publish_job(
+        mvcc: &MvccGraph,
+        name: &VectorName,
+        random: &mut StdRng,
+    ) {
+        mvcc.commit_job(|g| {
+            let main = (random.random_range(0..3) == 0).then(|| vector_main_of(g, name));
+            let attributes = match name.0 {
+                EntityType::Node => g.node_attrs.clone(),
+                EntityType::Relationship => g.relationship_attrs.clone(),
+            };
+            let attribute = g.get_global_attribute_id(&name.1.1).unwrap() as u16;
+            let entry = VectorIndexVersion::entry_mut(&mut g.falkordb_index, name).unwrap();
+            if let Some(main) = main {
+                entry.index.merge_all(main);
+            } else {
+                let (count, seal) = (random.random_range(0..4), random.random());
+                entry.index.fold_oldest(&attributes, attribute, count, seal);
+            }
+            entry.finish_build();
+        });
+    }
+
+    /// Clauses that write some of the nodes or of the relationships, picked by id. Half of them get
+    /// one value and half another, each a vector of `dimension` or, one time in three, a value no
+    /// index holds.
+    fn random_write(
+        random: &mut StdRng,
+        dimension: usize,
+    ) -> String {
+        let mut pick = |count: usize| random.random_range(0..count);
+        let which = format!("WHERE id(x) % 7 = {}", pick(7));
+        let (nodes, edges) = (
+            format!("MATCH (x) {which}"),
+            format!("MATCH ()-[x]->() {which}"),
+        );
+        let [even, odd] = [(); 2].map(|()| {
+            let rest = format!(", {}", pick(20)).repeat(dimension - 1);
+            match pick(15) {
+                0 => "1".into(),
+                1 => "NULL".into(),
+                2 => "vecf32([1])".into(),
+                3 => format!("vecf32([0.0 / 0.0{rest}])"),
+                4 => format!("vecf32([1e39{rest}])"),
+                _ => format!("vecf32([{} + id(x) % 5{rest}])", pick(20)),
+            }
+        });
+        let value = format!("CASE id(x) % 2 WHEN 0 THEN {even} ELSE {odd} END");
+        match pick(9) {
+            0 | 1 => format!("{nodes} SET x.embedding = {value}"),
+            2 | 3 => format!("{edges} SET x.embedding = {value}"),
+            4 => format!("{nodes} SET x:Person"),
+            5 => format!("{nodes} REMOVE x:Person"),
+            6 => format!("{nodes} DELETE x"),
+            7 => format!("{edges} DELETE x"),
+            _ => format!(
+                "{nodes} CREATE (x)-[:KNOWS {{embedding: {value}}}]->(:Person {{embedding: {value}}})"
+            ),
+        }
+    }
+
+    /// L1, L2, L4 and Constraints 2, 11 and 19, over random writes of several commits each. The
+    /// write's own version and the one it publishes hold what they must, though jobs publish during
+    /// the write, a build of the first version included. An abandoned write, and a published one,
+    /// change nothing in the version before them. Returns the last version's graphs.
+    fn random_writes(seed: u64) -> [Vec<String>; 2] {
+        let (mut g, _, names) = people_on_a_grid(40, 25);
+        for name in &names {
+            create_vector_index_on(&mut g, name, None);
+        }
+        let mains = names.each_ref().map(|name| vector_main_of(&g, name));
+        let mvcc = MvccGraph::from_graph(g);
+        let mut random = StdRng::seed_from_u64(seed);
+        for round in 0..40 {
+            let start = mvcc.read();
+            let before = names.each_ref().map(|name| contents(&start, name));
+            let mut fork = mvcc.fork();
+            for _ in 0..random.random_range(1..=3) {
+                let at = random.random_range(0..2);
+                let (name, entry) = (&names[at], index(&mvcc.read(), &names[at]).clone());
+                if random.random_range(0..3) > 0 {
+                    // No job publishes here.
+                } else if !entry.is_building() {
+                    publish_job(&mvcc, name, &mut random);
+                } else if round > 5 {
+                    let main = Arc::clone(&mains[at]);
+                    let built = mvcc.commit_vector_build(name, entry.generation, main);
+                    assert_eq!(built, Ok(true));
+                }
+                let writes = [(); 2].map(|()| random_write(&mut random, 2));
+                run(&mut fork, &writes.join(" WITH count(*) AS written "));
+                let what = format!("seed {seed}, round {round}: {writes:?}");
+                for name in &names {
+                    assert_holds(&fork, name, &what);
+                }
+            }
+            if random.random_range(0..4) == 0 {
+                drop(fork);
+            } else {
+                // The commit adds the write's own entries to what the jobs left.
+                let entries = |g: &Graph| names.each_ref().map(|name| counts(g, name).1);
+                let own = names
+                    .each_ref()
+                    .map(|name| index(&fork, name).index.own_entries());
+                let [nodes, edges] = entries(&mvcc.read());
+                let after = entries(&mvcc.commit_concurrent(fork).unwrap());
+                assert_eq!(
+                    after,
+                    [nodes + own[0], edges + own[1]],
+                    "seed {seed}, round {round}"
+                );
+            }
+            for (name, before) in names.iter().zip(before) {
+                let what = format!("seed {seed}, after round {round}");
+                assert_holds(&mvcc.read(), name, &what);
+                assert_eq!(index(&mvcc.read(), name).index.own_entries(), 0);
+                assert!(contents(&start, name) == before, "{what}");
+            }
+        }
+        names.map(|name| {
+            assert!(!index(&mvcc.read(), &name).is_building());
+            contents(&mvcc.read(), &name)
+        })
+    }
+
+    /// And Constraint 18: the same writes make the same graphs, whatever order a map gives the
+    /// indexes in.
+    #[test]
+    fn random_writes_and_jobs_leave_exactly_what_the_index_must_hold() {
+        for seed in 0..6 {
+            assert!(random_writes(seed) == random_writes(seed), "seed {seed}");
+        }
+    }
+
+    /// Constraint 11, with the build job itself: writers commit in the middle of the rounds. They
+    /// insert, delete and rewrite entities the build read, and insert others that they delete.
+    #[test]
+    fn a_build_keeps_what_is_written_while_it_runs() {
+        const WRITES: usize = 12;
+        let (host, indexes) = vectors_building(1_200);
+        let builder = builder_on(&host, Sizing::fixed(1));
+        let state = parking_lot::Mutex::new((0, StdRng::seed_from_u64(7)));
+        let (writes, writing) = (Arc::new(AtomicUsize::new(0)), Arc::downgrade(&host));
+        let written = Arc::clone(&writes);
+        let ids = indexes.each_ref().map(|(id, _)| id.clone());
+        *builder.before_task.lock() = Some(Arc::new(move || {
+            let (tasks, random) = &mut *state.lock();
+            *tasks += 1;
+            // The first task of each job reads the version it builds.
+            if *tasks % 7 != 5 || writes.load(Ordering::SeqCst) == WRITES {
+                return;
+            }
+            writing.upgrade().unwrap().write(|fork| {
+                assert!(ids.iter().any(|id| building_generation(fork, id).is_some()));
+                for _ in 0..3 {
+                    run(fork, &random_write(random, 4));
+                }
+                // The second commit takes the vectors of half of its records, and moves the rest: at
+                // M 2 the lists are full, so an insert that met one without a vector would panic.
+                let brief = "UNWIND range(1, 40) AS i
+                     CREATE (n:Person {embedding: vecf32([i, i % 7, i % 3, 0])}) WITH n, i
+                     SET n.embedding = CASE i % 2 WHEN 0 THEN vecf32([i % 5, i, 1, 2]) END
+                     WITH n DELETE n";
+                run(fork, brief);
+            });
+            writes.fetch_add(1, Ordering::SeqCst);
+        }));
+        start_vector_builds(&builder, &host, 2);
+        wait_for_jobs(&builder);
+        assert_eq!(written.load(Ordering::SeqCst), WRITES);
+        assert!(host.warnings.lock().is_empty());
+        let g = host.mvcc.read();
+        for (id, _) in indexes {
+            assert!(!vector_index(&g, &id).unwrap().0, "{id:?}");
+            let IndexId::Vector(entity, key) = id else {
+                unreachable!()
+            };
+            assert_holds(&g, &(entity, key), "after the build");
+        }
+    }
+
+    /// Another write commits a new vector for n between this write's fork and its commit, which
+    /// gives n the label it has and so finds n's vector unchanged. The commit is refused, as the data
+    /// moved, and the write that runs again leaves n with the other's vector.
+    #[test]
+    fn a_write_that_another_overtook_runs_again() {
+        let (mvcc, [name, _]) = built(0);
+        let query = "MATCH (n) WHERE id(n) = 7 SET n:Person";
+        let mut fork = mvcc.fork();
+        run(&mut fork, query);
+        let other = "MATCH (n) WHERE id(n) = 7 SET n.embedding = vecf32([50, 50])";
+        let published = counts(&write(&mvcc, other), &name);
+        // From here on it is not compared with the published version, which has another's writes.
+        run(&mut fork, other);
+        assert_eq!(counts(&fork, &name), (2, 1));
+        assert_eq!(mvcc.commit_concurrent(fork).err(), Some(CommitError::Stale));
+
+        let g = write(&mvcc, query);
+        assert_eq!(counts(&g, &name), published);
+        assert_holds(&g, &name, "after the second run");
+        assert_eq!(knn(&g, &name, &[50.0, 50.0], 1), Ok(vec![(7, 0.0)]));
+    }
+
+    /// Constraint 10: a write that leaves an entity's vector as it was, or an entity out of the index
+    /// as it was, adds no entry and no graph. One that only looks as if it did adds an entry, the
+    /// last it made for the entity.
+    #[test]
+    fn a_write_adds_an_entry_only_for_a_vector_it_changes() {
+        let (mvcc, names) = built(10);
+        write(
+            &mvcc,
+            "MATCH (n), ()-[e]->() WHERE id(n) = 1 AND id(e) = 1
+             SET n.embedding = vecf32([7.5, 7.5]), e.embedding = vecf32([7.5, 7.5])
+             WITH count(*) AS one MATCH (n) WHERE id(n) = 20 SET n.embedding = vecf32([1])",
+        );
+        let unchanged = [
+            "MATCH (n), ()-[e]->() WHERE id(n) = 1 AND id(e) = 1
+             SET n.embedding = vecf32([7.5, 7.5]), e.embedding = vecf32([7.5, 7.5])",
+            "MATCH (n) WHERE id(n) < 5 SET n:Person",
+            "MATCH (n) WHERE id(n) = 4 REMOVE n:Person SET n:Person",
+            "MATCH (n) WHERE id(n) = 4 SET n.embedding = vecf32([9, 9]), n.embedding = vecf32([4, 0])",
+            "MATCH (n) WHERE id(n) = 20 SET n.embedding = vecf32([0.0 / 0.0, 1])",
+            "MATCH (n) WHERE id(n) = 21 CREATE (n)-[:KNOWS {embedding: vecf32([1e39, 0])}]->
+             (:Person {embedding: vecf32([1, 2, 3])})",
+            "CREATE (n:Person {embedding: vecf32([3, 3])}) DELETE n",
+            "MATCH (n) WHERE id(n) = 20 SET n.embedding = NULL",
+        ];
+        let changed = [
+            // An earlier commit of the query changed it, removed it or created it.
+            "MATCH (n) WHERE id(n) = 4 SET n.embedding = vecf32([9, 9])
+             WITH n SET n.embedding = vecf32([4, 0])",
+            "MATCH (n) WHERE id(n) = 5 SET n.embedding = NULL WITH n SET n.embedding = vecf32([5, 0])",
+            "CREATE (n:Person {embedding: vecf32([3, 3])}) WITH n DELETE n",
+            // -0.0 over 0.0, which SET alone takes for no change.
+            "MATCH (n) WHERE id(n) = 0
+             SET n.embedding = vecf32([9, 9]), n.embedding = vecf32([-1e-60, 0])",
+            "MATCH (n) WHERE id(n) = 6 SET n.embedding = vecf32([6, 1]) REMOVE n:Person",
+            "MATCH (n) WHERE id(n) = 6 SET n:Person, n.embedding = vecf32([6, 0])",
+        ];
+        for (at, query) in unchanged.into_iter().chain(changed).enumerate() {
+            let now = 2 + (at + 1).saturating_sub(unchanged.len());
+            let g = write(&mvcc, query);
+            assert_eq!(counts(&g, &names[0]), (now, now as u64), "{query}");
+            assert_eq!(counts(&g, &names[1]), (2, 1), "{query}");
+            assert_holds(&g, &names[0], query);
+            assert_holds(&g, &names[1], query);
+        }
+        // An index of the same name in the published version is another index, and says nothing.
+        let mut fork = mvcc.fork();
+        run(&mut fork, "MATCH (n) REMOVE n:Person");
+        drop_vector_index_on(&mut fork, &names[0]);
+        create_vector_index_on(&mut fork, &names[0], None);
+        run(&mut fork, "MATCH (n) WHERE id(n) = 8 SET n:Person");
+        assert!(index(&fork, &names[0]).index.held_ids().iter().eq([8]));
+    }
+
+    /// A created node goes into the index without a read of the label matrix, which would merge the
+    /// labels the write has added to it, and fold the matrix once in about 290 creates.
+    #[test]
+    fn creating_a_node_does_not_read_the_label_matrix() {
+        let (mvcc, [name, _]) = built(0);
+        let mut fork = mvcc.fork();
+        run(&mut fork, "CREATE (:Person {embedding: vecf32([1, 1])})");
+        assert!(!fork.node_labels_matrix.is_synced());
+        assert!(index(&fork, &name).index.held_ids().contains(60));
+    }
+
+    /// Constraint 9: a value the index cannot hold takes the entity out of it, without an error, and
+    /// no KNN returns the entity again (Constraint 2). It stays in the label's other indexes.
+    #[test]
+    fn a_value_the_index_cannot_hold_only_takes_the_entity_out() {
+        let (mvcc, [name, _]) = built(0);
+        let age = ArcStr::from("age");
+        commit_write(&mvcc, |g| {
+            create_index_on(g, &name.1.0, &age);
+            build_to_end(g, 100);
+        });
+        let vectors = "[1] [1,2,3] [] [0.0/0.0,1] [1,1e39] [-1e39,1]".split(' ');
+        let values = vectors.map(|elements| format!("vecf32({elements})"));
+        let others = ["1", "NULL", "[1, 2]"].map(String::from);
+        for (id, value) in values.chain(others).enumerate() {
+            let query = format!("MATCH (n) WHERE id(n) = {id} SET n.embedding = {value}");
+            let g = write(&mvcc, &query);
+            let held = index(&g, &name).index.held_ids();
+            assert!(!held.contains(id as u64), "{query}");
+            assert_holds(&g, &name, &query);
+            assert_eq!(range_scan(&g, &name.1.0, &age, 30, 30).len(), 60, "{query}");
+        }
+    }
+
+    /// A built index finds the others once main's entry point goes: deleted, without its label, or
+    /// with a vector it cannot hold.
+    #[test]
+    fn deleting_mains_entry_point_loses_no_other_entity() {
+        let invalid = "SET n.embedding = vecf32([0.0 / 0.0, 0])";
+        for change in ["DELETE n", "REMOVE n:Person", invalid] {
+            let (mvcc, [name, _]) = built(0);
+            let entry_point = index(&mvcc.read(), &name).index.main.entry_point().unwrap();
+            let query = format!("MATCH (n) WHERE id(n) = {entry_point} {change}");
+            let g = write(&mvcc, &query);
+            assert_eq!(knn(&g, &name, &[0.0, 0.0], 100).unwrap().len(), 59);
+            assert_holds(&g, &name, change);
+        }
+    }
+
+    /// Constraint 19's control: [`random_writes`] would see an abandoned write that skipped the copy
+    /// of a block it shares.
+    #[test]
+    fn an_edit_of_a_shared_block_is_seen_in_the_published_version() {
+        let (mvcc, [name, _]) = built(0);
+        let before = contents(&mvcc.read(), &name);
+        let mut fork = mvcc.fork();
+        let entry = VectorIndexVersion::entry_mut(&mut fork.falkordb_index, &name).unwrap();
+        entry.index.main_mut().set_links_in_place(1, &[0]);
+        drop(fork);
+        assert_ne!(contents(&mvcc.read(), &name), before);
+    }
+
+    /// A W is frozen at 50,000 entries, each id counted once, and the write goes on in another. Its
+    /// queries find what every one of them holds, and its commit publishes them all.
+    #[test]
+    fn a_write_freezes_its_graph_at_50_000_entries() {
+        let (mvcc, [name, _]) = built(0);
+        // Not a fork: the write knows no published version, so it takes all it is given.
+        let mut fork = mvcc.read().new_version();
+        // Ids of no entity, as deleted ones are.
+        let delete = |g: &mut Graph, ids: Range<u64>| {
+            let mut docs = IndexDocs::default();
+            let changed = docs.native.vectors.entry(name.clone()).or_default();
+            changed.ids = ids.collect();
+            g.apply_index_writes(&mut docs);
+        };
+        let own = |g: &Graph| {
+            let index = &index(g, &name).index;
+            (index.graph_count() - 1, index.own_entries())
+        };
+        delete(&mut fork, 1_000_000..1_049_998);
+        delete(&mut fork, 1_000_000..1_049_998);
+        assert_eq!(own(&fork), (1, 49_998));
+        let set = |g: &mut Graph, id, to| {
+            let query = format!("MATCH (n) WHERE id(n) = {id} SET n.embedding = vecf32({to})");
+            run(g, &query);
+        };
+        for (id, now) in [(1, (1, 49_999)), (2, (1, 50_000)), (3, (2, 50_001))] {
+            set(&mut fork, id, "[9, 9]");
+            assert_eq!(own(&fork), now);
+        }
+        delete(&mut fork, 2_000_000..2_100_000);
+        assert_eq!(own(&fork), (4, 150_001));
+        // Node 1 has an entry in a frozen graph, and gets one in the open W.
+        set(&mut fork, 1, "[8, 8]");
+        assert_eq!(own(&fork), (4, 150_002));
+        assert_holds(&fork, &name, "in the write");
+        let g = mvcc.commit_concurrent(fork).unwrap();
+        assert_eq!(counts(&g, &name), (5, 150_002));
+        assert_eq!(index(&g, &name).index.own_entries(), 0);
+        assert_holds(&g, &name, "published");
+    }
 }
 
 // --- List values: the array tree ---

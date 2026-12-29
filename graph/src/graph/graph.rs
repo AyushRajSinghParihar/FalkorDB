@@ -68,6 +68,7 @@ use std::{
     cell::LazyCell,
     collections::HashMap,
     hash::Hash,
+    mem,
     num::NonZeroUsize,
     sync::{
         Arc,
@@ -3546,7 +3547,6 @@ impl Graph {
     }
 
     /// Borrow the node attribute store directly.
-    #[cfg(any(test, feature = "vector-index"))]
     pub(crate) const fn node_attrs(&self) -> &AttributeStore {
         &self.node_attrs
     }
@@ -3942,6 +3942,12 @@ impl Graph {
             self.falkordb_index.apply(&mut docs.native, |entity, id| {
                 BuildCursor::from_id(entity, id, endpoints)
             });
+        }
+        if !docs.native.vectors.is_empty() {
+            // Out of the graph while it changes: a vector index reads the rest of the graph.
+            let mut index = mem::take(&mut self.falkordb_index);
+            index.apply_vector_writes(&mut docs.native, self);
+            self.falkordb_index = index;
         }
     }
 

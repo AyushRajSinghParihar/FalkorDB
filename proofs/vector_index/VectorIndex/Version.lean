@@ -50,7 +50,7 @@ def Listed.empty : Listed :=
   { graph := Stored.empty, ids := [], once := List.nodup_nil
     complete := fun x => by simp [empty_entry] }
 
--- RUST graph/src/index/falkordb/vector/version.rs `VectorIndexVersion::graphs_not_in_main` [MODELLED] Index.newer, reversed: `sealed`, `open` and `unfolded` one after another, oldest first; tested by held_ids_and_the_counts_follow_the_newest_entry
+-- RUST graph/src/index/falkordb/vector/version.rs `VectorIndexVersion::graphs_not_in_main` [MODELLED] Index.newer, reversed: `sealed`, `open` and `unfolded` one after another, oldest first, then a write's own open W (Write.lean); tested by held_ids_and_the_counts_follow_the_newest_entry
 structure Index where
   given : Given
   building : Bool
@@ -235,7 +235,7 @@ Each row names the test that checks it.
 -- RUST graph/src/index/falkordb/vector/version.rs `<VectorIndexVersion as VersionedIndex>::entry` [NOT COVERED] a map lookup; tested by a_vector_index_created_again_is_a_new_index
 -- RUST graph/src/index/falkordb/vector/version.rs `<VectorIndexVersion as VersionedIndex>::entry_mut` [NOT COVERED] a map lookup; tested by a_writer_from_before_a_vector_build_ended_keeps_the_built_index
 -- RUST graph/src/index/falkordb/vector/version.rs `<VectorIndexVersion as VersionedIndex>::writer_record` [NOT COVERED] unreachable!: no indexer batch and no writer reaches a vector index through it
--- RUST graph/src/index/falkordb/vector/version.rs `<VectorIndexVersion as VersionedIndex>::writer_rebase` [NOT COVERED] does nothing: no write reaches a vector index before #4324, so the published copy is right as it is; tested by a_writer_from_before_a_vector_build_ended_keeps_the_built_index
+-- RUST graph/src/index/falkordb/vector/version.rs `<VectorIndexVersion as VersionedIndex>::writer_rebase` [NOT COVERED] unreachable!: a write's graphs move with VectorIndexVersion::rebase_onto (Write.lean)
 -- RUST graph/src/index/falkordb/vector/version.rs `<VectorIndexVersion as VersionedIndex>::indexer_catch_up` [NOT COVERED] unreachable!: no indexer batch and no writer reaches a vector index through it
 -- RUST graph/src/index/falkordb/vector/version.rs `<VectorIndexVersion as VersionedIndex>::indexer_insert` [NOT COVERED] unreachable!: no indexer batch and no writer reaches a vector index through it
 -- RUST graph/src/index/falkordb/vector/version.rs `<VectorIndexVersion as VersionedIndex>::batch_len` [NOT COVERED] unreachable!: no indexer batch and no writer reaches a vector index through it

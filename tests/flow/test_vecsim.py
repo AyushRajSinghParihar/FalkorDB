@@ -513,3 +513,26 @@ class testVecsim():
             check(with_index=True)
             g.query(f"DROP VECTOR INDEX FOR {pattern} ON (x.v)")
             check(with_index=False)
+
+    def test16_write_query_finds_its_own_writes(self):
+        # a KNN after a WITH in a write query sees what the query wrote before it, and so does the
+        # next query. An entity whose vector the index cannot hold any more does not come back.
+        # The vectors are on a line, and no two next to each other go: before a merge, a KNN may miss
+        # what is only behind two that went (#4030).
+        g = Graph(self.conn, "vecsim_own_writes")
+        g.create_node_vector_index("W", "v", dim=2, similarity_function="euclidean")
+        wait_for_indices_to_sync(g)
+        g.query("UNWIND range(0, 5) AS i CREATE (:W {i: i, v: vecf32([i, 0])})")
+
+        knn = """CALL db.idx.vector.queryNodes('W', 'v', 10, vecf32([0, 0]))
+                 YIELD node, score WITH node ORDER BY score RETURN collect(node.i)"""
+        writes = [("CREATE (:W {i: 6, v: vecf32([0.5, 0])})", [0, 6, 1, 2, 3, 4, 5]),
+                  ("MATCH (n:W {i: 1}) SET n.v = vecf32([9, 0])", [0, 6, 2, 3, 4, 5, 1]),
+                  ("MATCH (n:W {i: 3}) DELETE n", [0, 6, 2, 4, 5, 1]),
+                  ("MATCH (n:W {i: 5}) SET n.v = NULL", [0, 6, 2, 4, 1])]
+        if "vector-index" in os.getenv("FALKORDB_FEATURES", ""):
+            writes.append(("MATCH (n:W {i: 6}) SET n.v = vecf32([0.0 / 0.0, 0])", [0, 2, 4, 1]))
+        for write, expected in writes:
+            res = g.query(f"{write} WITH count(*) AS written {knn}").result_set
+            assert res == [[expected]], write
+            assert g.ro_query(knn).result_set == [[expected]], write

@@ -378,7 +378,7 @@ impl<K: VersionedIndex> IndexEntry<K> {
     }
 
     /// Flip the index `Ready`: one job built it whole. It counts as a batch, so a writer that
-    /// forked before takes the published copy as it commits ([`Graph::rebase_onto_indexer_batches`]).
+    /// forked before is rebased onto it as it commits ([`Graph::rebase_onto_indexer_batches`]).
     #[cfg(any(test, feature = "vector-index"))]
     pub(crate) fn finish_build(&mut self) {
         self.indexer_commits += 1;
@@ -679,11 +679,12 @@ impl Graph {
     }
 
     /// For a writer's fork that no other writer's commit made stale, as it escalates: rebase it onto
-    /// the indexer batches committed since it was made. Each index still `Building` here that a
+    /// the indexer batches committed since it was made. Each column still `Building` here that a
     /// batch moved on in `published` becomes `published`'s copy, with the entities the fork changed
-    /// in it re-applied ([`VersionedIndex::writer_rebase`]). An index no batch moved on keeps the
-    /// fork's copy, and so does one the fork created, or dropped and created again. Batches change
-    /// no data, so what the writer read still holds.
+    /// in it re-applied ([`VersionedIndex::writer_rebase`]). A vector index a job moved on takes
+    /// `published`'s graphs under the fork's own ([`VectorIndexVersion::rebase_onto`]). An index no
+    /// batch moved on keeps the fork's copy, and so does one the fork created, or dropped and created
+    /// again. Batches change no data, so what the writer read still holds.
     pub(crate) fn rebase_onto_indexer_batches(
         &mut self,
         published: &Self,
@@ -693,12 +694,19 @@ impl Graph {
         }
         let vector_indexes = self.falkordb_index.vector_indexes.keys();
         for name in vector_indexes.cloned().collect::<Vec<_>>() {
-            self.rebase_index::<VectorIndexVersion>(published, &name);
+            if self.overtaken::<VectorIndexVersion>(published, &name)
+                && let Some(theirs) = VectorIndexVersion::entry(&published.falkordb_index, &name)
+                && let Some(ours) = VectorIndexVersion::entry_mut(&mut self.falkordb_index, &name)
+            {
+                ours.index.rebase_onto(&theirs.index);
+                ours.state = theirs.state.clone();
+                ours.indexer_commits = theirs.indexer_commits;
+            }
         }
     }
 
     /// Whether [`Self::rebase_onto_indexer_batches`] has anything to do: whether an indexer batch
-    /// moved on, in `published`, an index still `Building` here. Every escalating write asks, so it
+    /// moved on, in `published`, an index of this version. Every escalating write asks, so it
     /// looks no index up unless a batch was published since this version was made.
     pub(crate) fn overtaken_by_indexer_batches(
         &self,
@@ -716,8 +724,8 @@ impl Graph {
                     .any(|name| self.overtaken::<VectorIndexVersion>(published, name)))
     }
 
-    /// Whether an indexer batch moved on, in `published`, index `name`, still `Building` here: the
-    /// same index (the same generation), with more batches committed on it.
+    /// Whether an indexer batch moved on, in `published`, index `name`: the same index (the same
+    /// generation), with more batches committed on it. No batch moves on a column that is `Ready`.
     fn overtaken<K: VersionedIndex>(
         &self,
         published: &Self,
@@ -728,8 +736,7 @@ impl Graph {
             K::entry(&published.falkordb_index, name),
         ) {
             (Some(ours), Some(theirs)) => {
-                ours.is_building()
-                    && theirs.generation == ours.generation
+                theirs.generation == ours.generation
                     && theirs.indexer_commits != ours.indexer_commits
             }
             _ => false,

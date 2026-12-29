@@ -18,9 +18,9 @@ The rounds are `Rounds.rounds` and the walk is `Reachability.walk`, so the claim
 they choose.
 
 What the model leaves out:
-- **Writes during the build.** The job reads one version and publishes over a later one. No write
-  reaches a vector index before #4324, so the model builds and publishes at one version, and the
-  published index has no graph but main.
+- **Writes during the build.** The job reads one version and publishes over a later one. The model
+  builds and publishes at one version, so the published index has no graph but main. The graphs of the
+  writes committed meanwhile stay above it: `Write.build_keeps_writes`.
 - **When a build runs.** The job publishes only into the generation it was started for, while that is
   still `Building`. The model's `build` says what a publish makes, on any version. Tested by
   a_vector_build_nobody_wants_publishes_nothing.
@@ -124,7 +124,7 @@ def built (c : Choices) (v : Version) (o : Options) : Listed :=
       · simp [h, v.fits x h.1]
       · simp [h] }
 
--- RUST graph/src/graph/mvcc_graph.rs `MvccGraph::commit_vector_build` [CONDITIONAL] Build.build: buildPublishes; one new version of the published one, which changes no data; the index's other graphs stay, and there are none before #4324; that it refuses another generation is tested by a_vector_build_nobody_wants_publishes_nothing
+-- RUST graph/src/graph/mvcc_graph.rs `MvccGraph::commit_vector_build` [CONDITIONAL] Build.build: buildPublishes; one new version of the published one, which changes no data; the index's other graphs, of the writes committed during the build, stay above main (Write.build_keeps_writes); that it refuses another generation is tested by a_vector_build_nobody_wants_publishes_nothing
 -- RUST graph/src/index/falkordb/versioned.rs `IndexEntry::finish_build` [CONDITIONAL] buildPublishes (`building`); the count it raises is not modelled, tested by a_writer_from_before_a_vector_build_ended_keeps_the_built_index
 def build (c : Choices) (v : Version) : Version :=
   { v with index := v.index.map fun i =>

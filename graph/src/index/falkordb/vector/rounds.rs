@@ -120,12 +120,17 @@ pub fn insert_pending(
     );
 }
 
-/// How many vectors [`retain_valid_vectors`] reads at once, into one buffer.
-const VECTOR_READ_BATCH: usize = 256;
+/// How many vectors to read at once, into one buffer.
+pub(super) const VECTOR_READ_BATCH: usize = 256;
 
-/// Keeps the ids whose vector in `attributes` is valid: of the index's dimension, with every
-/// element finite (#4030's reference). An index of dimension 0 keeps none, an empty vector
-/// included.
+/// Whether an index holds a `vector` that is as long as its dimension: every element is finite, and
+/// there is one (#4030's reference).
+pub(super) fn is_valid(vector: &[f32]) -> bool {
+    !vector.is_empty() && vector.iter().all(|x| x.is_finite())
+}
+
+/// Keeps the ids whose vector in `attributes` is valid: of the index's dimension, and
+/// [`is_valid`].
 fn retain_valid_vectors(
     options: WriteOptions,
     attributes: &AttributeStore,
@@ -153,7 +158,7 @@ fn retain_valid_vectors(
             &mut vectors,
         );
         for (at, vector) in batch.zip(vectors.iter().copied()) {
-            if vector.is_some_and(|v| v[..dimension].iter().all(|x| x.is_finite())) {
+            if vector.is_some_and(|v| is_valid(&v[..dimension])) {
                 ids[kept] = ids[at];
                 kept += 1;
             }
