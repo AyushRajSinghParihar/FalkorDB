@@ -710,7 +710,11 @@ class testIndexCreationFlow():
         # new index includes 2 fields (b,v) while the former index included just
         # one (v) we're expecting their overall construction time to be similar
         # using 3x to account for per-field attribute lookup overhead
-        assert elapsed_2 < elapsed * 3
+        #
+        # not in a coverage build: its threads share the counters, so indexes
+        # that build side by side slow each other down
+        if not CODE_COVERAGE:
+            assert elapsed_2 < elapsed * 3
 
     def test13_multi_fulltext_index_creation(self):
         # interrupt index creation by adding/removing fields
